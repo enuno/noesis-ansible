@@ -1,0 +1,144 @@
+---
+# Read-only post-deploy validation. Skipped under --check (nothing applied).
+
+- name: Validate the live deployment
+  when: not ansible_check_mode
+  block:
+    - name: List Services in the Argo CD namespace
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ argocd_kubeconfig }}"
+        context: "{{ argocd_context }}"
+        api_version: v1
+        kind: Service
+        namespace: "{{ argocd_namespace }}"
+      register: argocd_validate_services
+
+    - name: Assert no Service in the namespace is reachable off-cluster
+      ansible.builtin.assert:
+        that:
+          - (argocd_validate_services.resources | map(attribute='spec.type') | reject('equalto', 'ClusterIP') | list | length) == 0
+        fail_msg: >-
+          Non-ClusterIP Service(s) in {{ argocd_namespace }}:
+          {{ argocd_validate_services.resources | rejectattr('spec.type', 'equalto', 'ClusterIP')
+             | map(attribute='metadata.name') | join(', ') }}. Argo CD must only be
+          reachable through the Tailscale Ingress.
+        quiet: true
+
+    - name: List Ingresses in the Argo CD namespace
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ argocd_kubeconfig }}"
+        context: "{{ argocd_context }}"
+        api_version: networking.k8s.io/v1
+        kind: Ingress
+        namespace: "{{ argocd_namespace }}"
+      register: argocd_validate_ingresses
+
+    - name: Assert every Ingress is a Tailscale Ingress without Funnel
+      ansible.builtin.assert:
+        that:
+          - (argocd_validate_ingresses.resources | rejectattr('spec.ingressClassName', 'defined') | list | length) == 0
+          - (argocd_validate_ingresses.resources | map(attribute='spec.ingressClassName') | reject('equalto', 'tailscale') | list | length) == 0
+          - (argocd_validate_ingresses.resources | map(attribute='metadata.annotations') | map('default', {}) | map('dict2items') | flatten
+             | selectattr('key', 'equalto', 'tailscale.com/funnel') | list | length) == 0
+        fail_msg: >-
+          An Ingress in {{ argocd_namespace }} is not a Funnel-free Tailscale
+          Ingress. Only {{ argocd_tailscale_ingress_name }} (ingressClassName
+          tailscale) may exist.
+        quiet: true
+
+    - name: Wait for the operator to publish the tailnet hostname on the Ingress
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ argocd_kubeconfig }}"
+        context: "{{ argocd_context }}"
+        api_version: networking.k8s.io/v1
+        kind: Ingress
+        namespace: "{{ argocd_namespace }}"
+        name: "{{ argocd_tailscale_ingress_name }}"
+      register: argocd_validate_ingress
+      until:
+        - argocd_validate_ingress.resources | length == 1
+        - (argocd_validate_ingress.resources[0].status.loadBalancer.ingress | default([]) | length) > 0
+      retries: "{{ argocd_readiness_retries }}"
+      delay: "{{ argocd_readiness_delay }}"
+      when: argocd_tailscale_expose_enabled | bool
+
+    - name: Assert the Ingress status carries the expected tailnet name
+      ansible.builtin.assert:
+        that:
+          - argocd_validate_ingress.resources[0].status.loadBalancer.ingress[0].hostname | default('') == argocd_tailscale_fqdn
+        fail_msg: >-
+          Ingress status hostname is
+          '{{ argocd_validate_ingress.resources[0].status.loadBalancer.ingress[0].hostname | default('') }}',
+          expected {{ argocd_tailscale_fqdn }}. The name may still be held by
+          another device, or the proxy may be unsigned under Tailnet Lock.
+        quiet: true
+      when: argocd_tailscale_expose_enabled | bool
+
+    - name: Wait for the operator's proxy StatefulSet for this Ingress
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ argocd_kubeconfig }}"
+        context: "{{ argocd_context }}"
+        api_version: apps/v1
+        kind: StatefulSet
+        namespace: "{{ argocd_tailscale_operator_namespace }}"
+        label_selectors:
+          - "tailscale.com/parent-resource={{ argocd_tailscale_ingress_name }}"
+          - "tailscale.com/parent-resource-ns={{ argocd_namespace }}"
+          - "tailscale.com/parent-resource-type=ingress"
+      register: argocd_validate_proxy
+      until:
+        - argocd_validate_proxy.resources | length == 1
+        - (argocd_validate_proxy.resources[0].status.readyReplicas | default(0) | int) >= 1
+      retries: "{{ argocd_readiness_retries }}"
+      delay: "{{ argocd_readiness_delay }}"
+      when: argocd_tailscale_expose_enabled | bool
+
+    - name: Check whether this control node is itself on the tailnet
+      ansible.builtin.command:
+        argv: ["{{ argocd_tailscale_cli }}", status, --json]
+      register: argocd_local_ts
+      changed_when: false
+      failed_when: false
+      delegate_to: localhost
+      become: false
+      when:
+        - argocd_tailscale_expose_enabled | bool
+        - argocd_tailscale_probe_enabled | bool
+
+    - name: Decide whether the HTTPS probe can run
+      ansible.builtin.set_fact:
+        argocd_probe_reason: >-
+          {{ 'probe disabled (argocd_tailscale_probe_enabled=false)' if not (argocd_tailscale_probe_enabled | bool)
+             else ('tailscale CLI unavailable on the control node (rc=' ~ (argocd_local_ts.rc | default('n/a')) ~ ')')
+               if (argocd_local_ts.rc | default(1)) != 0
+             else ('control node tailscale BackendState is '
+                   ~ ((argocd_local_ts.stdout | from_json).BackendState | default('unknown')))
+               if ((argocd_local_ts.stdout | from_json).BackendState | default('')) != 'Running'
+             else '' }}
+      when: argocd_tailscale_expose_enabled | bool
+
+    - name: Probe the tailnet URL over HTTPS (certificate verified)
+      ansible.builtin.uri:
+        url: "{{ argocd_url }}/healthz"
+        method: GET
+        validate_certs: true
+        status_code: 200
+        timeout: 30
+        return_content: false
+      register: argocd_probe
+      until: argocd_probe.status == 200
+      retries: 10
+      delay: 15
+      delegate_to: localhost
+      become: false
+      when:
+        - argocd_tailscale_expose_enabled | bool
+        - argocd_probe_reason | trim | length == 0
+
+    - name: Report the tailnet probe result
+      ansible.builtin.debug:
+        msg: >-
+          HTTPS probe of {{ argocd_url }}/healthz:
+          {{ ('status ' ~ argocd_probe.status) if (argocd_probe is defined and argocd_probe is not skipped)
+             else ('NOT RUN - ' ~ (argocd_probe_reason | trim)) }}
+      when: argocd_tailscale_expose_enabled | bool

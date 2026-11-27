@@ -1,0 +1,28 @@
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ argocd_tailscale_ingress_name | to_json }}
+  namespace: {{ argocd_namespace | to_json }}
+  labels:
+    app.kubernetes.io/name: argocd-server-tailscale
+    app.kubernetes.io/part-of: argocd
+    app.kubernetes.io/managed-by: ansible-argocd
+  annotations: {{ argocd_ingress_annotations | to_json }}
+spec:
+  ingressClassName: {{ argocd_tailscale_ingress_class | to_json }}
+  tls:
+    # Short hostname only: the operator appends the tailnet domain and issues
+    # the certificate. No secretName — Tailscale holds the certificate.
+    - hosts:
+        - {{ argocd_tailscale_hostname | to_json }}
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ (argocd_release_name ~ '-server') | to_json }}
+                port:
+                  name: {{ ('https' if (argocd_server_backend_tls | bool) else 'http') | to_json }}

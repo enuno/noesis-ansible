@@ -1,0 +1,24 @@
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ argocd_bootstrap_name | to_json }}
+  namespace: {{ argocd_namespace | to_json }}
+  labels:
+    app.kubernetes.io/part-of: argocd
+    app.kubernetes.io/managed-by: ansible-argocd
+spec:
+  project: {{ argocd_bootstrap_project | to_json }}
+  source:
+    repoURL: {{ argocd_bootstrap_repo_url | to_json }}
+    targetRevision: {{ argocd_bootstrap_target_revision | to_json }}
+    path: {{ argocd_bootstrap_path | to_json }}
+  destination:
+    server: {{ argocd_bootstrap_destination_server | to_json }}
+    namespace: {{ argocd_bootstrap_destination_namespace | to_json }}
+{% if argocd_bootstrap_automated | bool %}
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+{% endif %}
