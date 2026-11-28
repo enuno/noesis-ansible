@@ -71,7 +71,10 @@
       - item.name is defined
       - item.name is match('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
       - item.url | default('') | length > 0
-      - item.url is not match('^[a-z+]+://[^/@]*:[^/@]*@')
+      # No userinfo at all on http(s); on ssh:// only a bare user name
+      # (ssh://git@host/...). A colon or %-escape in userinfo is a credential.
+      - item.url is not match('^https?://[^/@]*@')
+      - item.url is not match('^[a-z0-9+.-]+://[^/@]*[:%][^/@]*@')
       - >-
         (item.username_bws_key | default('') | length > 0)
         or (item.password_bws_key | default('') | length > 0)
@@ -124,7 +127,8 @@
   ansible.builtin.assert:
     that:
       - argocd_bootstrap_repo_url | length > 0
-      - argocd_bootstrap_repo_url is not match('^[a-z+]+://[^/@]*:[^/@]*@')
+      - argocd_bootstrap_repo_url is not match('^https?://[^/@]*@')
+      - argocd_bootstrap_repo_url is not match('^[a-z0-9+.-]+://[^/@]*[:%][^/@]*@')
       - argocd_bootstrap_path | length > 0
       - argocd_bootstrap_name is match('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
     fail_msg: >-
