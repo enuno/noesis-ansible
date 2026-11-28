@@ -157,9 +157,11 @@ upserts three keys: plaintext, hash and mtime. Values travel on stdin, never
 argv. The `bws secret create KEY VALUE PROJECT` CLI puts the value on argv
 and is not used. The helper looks each key up first, creates or updates only
 when the key is absent or different, then reads it back. A second run reports
-`unchanged`. If `argocd_delete_initial_admin_secret=true` as well, the role
-deletes `argocd-initial-admin-secret`, but only after it re-reads all three
-keys from Bitwarden.
+`unchanged`. Deleting `argocd-initial-admin-secret` is a separate gate,
+`argocd_delete_initial_admin_secret=true`, with its own block. It runs on the
+escrow run or on any later run, and it can be retried. It deletes the secret
+only when Bitwarden holds all three admin keys and the escrowed plaintext
+equals the initial secret's password. Otherwise it refuses.
 
 Delivery options:
 
@@ -226,8 +228,9 @@ ansible-playbook ... -e argocd_enabled=true -e argocd_kubeconfig=<path> -e argoc
 ansible-playbook ... --tags argocd_secrets -e argocd_enabled=true -e argocd_bws_write_enabled=true
 
 # 4. After verifying a login with the escrowed password, drop the initial secret
+#    (read-only token is enough; works on any later run and can be retried)
 ansible-playbook ... --tags argocd_secrets -e argocd_enabled=true \
-  -e argocd_bws_write_enabled=true -e argocd_delete_initial_admin_secret=true
+  -e argocd_delete_initial_admin_secret=true
 
 # 5. Idempotency: rerun step 2 and require changed=0
 ```

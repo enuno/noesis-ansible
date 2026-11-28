@@ -486,6 +486,36 @@ rc, out = run_play([upsert, check_fail], dict(wb_vars, argocd_bws_write_enabled=
                    name="wb-off")
 check("write disabled sends nothing", rc == 0 and "skipping" in out.lower())
 
+print("\n== initial-secret cleanup gate (MOCK helper) ==")
+wb_doc = load(writeback)
+escrow_block = [t_ for t_ in wb_doc if t_.get("name") == "Escrow the generated admin credential"][0]
+cleanup_block = [t_ for t_ in wb_doc if t_.get("name", "").startswith("Delete argocd-initial-admin-secret after")][0]
+check("delete is outside the escrow-needed block",
+      not any("state" in (x.get("kubernetes.core.k8s") or {}) for x in walk_tasks(escrow_block["block"]))
+      and "argocd_escrow_needed | bool" not in yaml.safe_dump(cleanup_block))
+check("cleanup gated only by its own switch and check mode",
+      cleanup_block["when"] == ["argocd_delete_initial_admin_secret | bool", "not ansible_check_mode"])
+reread = task_by_name(writeback, "Re-read the escrowed admin credential from Bitwarden")
+compare = task_by_name(writeback, "Compare the escrowed password with the initial secret (boolean only)")
+refuse = task_by_name(writeback, "Refuse deletion unless Bitwarden holds the same password")
+cleanup_vars = dict(wb_vars, argocd_cleanup_initial={"resources": [{"data": {"password": b64("plain-" + SENTINEL)}}]})
+full = {"ARGOCD_K3S_ADMIN_PASSWORD": "plain-" + SENTINEL, "ARGOCD_K3S_ADMIN_PASSWORD_BCRYPT": "$2a$10$h",
+        "ARGOCD_K3S_ADMIN_PASSWORD_MTIME": "2026-11-27T00:00:00Z"}
+for label, store_data, ok in [
+        ("earlier escrow verifies and allows delete", full, True),
+        ("mismatched escrow refuses delete", dict(full, ARGOCD_K3S_ADMIN_PASSWORD="other-" + SENTINEL), False),
+        ("missing mtime refuses delete", {k: v for k, v in full.items() if not k.endswith("MTIME")}, False)]:
+    write_fixture(store_data)
+    rc, out = run_play([reread, compare, refuse], cleanup_vars, mock_env, name="cl-" + str(abs(hash(label)) % 10 ** 8))
+    check(label, (rc == 0) if ok else (rc != 0 and "Refusing to delete" in out), out[-600:])
+    check("no secret value in output (%s)" % label, SENTINEL not in out)
+
+print("\n== operator install names its Deployment for the readiness wait ==")
+helm_task = task_by_name(os.path.join(TASKS, "tailscale-operator.yml"), "Install the pinned tailscale-operator chart")
+check("operator fullnameOverride == argocd_tailscale_operator_deployment",
+      helm_task["kubernetes.core.helm"]["release_values"].get("fullnameOverride")
+      == "{{ argocd_tailscale_operator_deployment }}")
+
 # ---------------------------------------------------------------------------
 print("\n== helper unit tests (fake SDK client, in-process) ==")
 spec = importlib.util.spec_from_file_location("argocd_bws", HELPER)
