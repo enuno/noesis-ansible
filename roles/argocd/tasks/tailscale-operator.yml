@@ -81,6 +81,10 @@
         timeout: "{{ argocd_helm_timeout }}s"
         atomic: true
         release_values:
+          # Names the Deployment exactly what preflight and the readiness wait
+          # look for. The chart default is "operator"; roles/tailscale_k8s
+          # (and inventory/argocd-k8s) use "tailscale-operator".
+          fullnameOverride: "{{ argocd_tailscale_operator_deployment }}"
           installCRDs: true
           oauthSecretVolume:
             secret:
