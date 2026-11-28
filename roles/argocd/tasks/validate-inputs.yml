@@ -1,0 +1,168 @@
+---
+# Pure input validation: no cluster call, no Bitwarden call. Runs before
+# anything else so a bad inventory fails in seconds, under --check too.
+
+- name: Require an explicit, supported target
+  ansible.builtin.assert:
+    that:
+      - argocd_kubeconfig | length > 0
+      - argocd_context | length > 0
+      - argocd_cluster_flavor in argocd_cluster_flavors_supported
+    fail_msg: >-
+      Set argocd_kubeconfig, argocd_context and argocd_cluster_flavor
+      ({{ argocd_cluster_flavors_supported | join('|') }}) explicitly. The role
+      never falls back to the current kubectl context or a default path.
+    quiet: true
+
+- name: Require valid release coordinates and pinned versions
+  ansible.builtin.assert:
+    that:
+      - argocd_namespace is match('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
+      - argocd_release_name is match('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
+      - argocd_chart_version is match('^[0-9]+\.[0-9]+\.[0-9]+$')
+      - argocd_app_version is match('^v[0-9]+\.[0-9]+\.[0-9]+$')
+      - argocd_tailscale_operator_chart_version is match('^[0-9]+\.[0-9]+\.[0-9]+$')
+      - (argocd_helm_timeout | int) > 0
+    fail_msg: >-
+      Namespace and release must be DNS labels; chart and app versions must be
+      exact pins (no "latest", no ranges).
+    quiet: true
+
+- name: Require the only implemented secret delivery mechanism
+  ansible.builtin.assert:
+    that:
+      - argocd_secrets_delivery == 'ansible'
+    fail_msg: >-
+      argocd_secrets_delivery={{ argocd_secrets_delivery }} is not implemented.
+      The Bitwarden sm-operator is read-only (Bitwarden -> Kubernetes), owns
+      the whole target Secret, and cannot set the labels Argo CD requires
+      (argocd.argoproj.io/secret-type, app.kubernetes.io/part-of). See the
+      "Secret delivery options" section of docs/argocd-k8s-runbook.md.
+    quiet: true
+
+- name: Require a Bitwarden project and a complete key map
+  vars:
+    argocd_uuid_re: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    argocd_bws_required_logical_names:
+      - preflight
+      - admin_password
+      - admin_password_bcrypt
+      - admin_password_mtime
+      - server_secretkey
+      - oidc_client_secret
+      - tailscale_oauth_client_id
+      - tailscale_oauth_client_secret
+  ansible.builtin.assert:
+    that:
+      - argocd_bws_project_id is match(argocd_uuid_re)
+      - (argocd_bws_organization_id | length == 0) or (argocd_bws_organization_id is match(argocd_uuid_re))
+      - argocd_bws_secret_keys is mapping
+      - (argocd_bws_required_logical_names | difference(argocd_bws_secret_keys.keys() | list) | length) == 0
+      - (argocd_bws_secret_keys.values() | select('match', '^[A-Z0-9_]+$') | list | length) == (argocd_bws_secret_keys | length)
+    fail_msg: >-
+      argocd_bws_project_id must be a UUID and argocd_bws_secret_keys must map
+      every logical name ({{ argocd_bws_required_logical_names | join(', ') }})
+      to an UPPER_SNAKE Bitwarden key (SERVICE_NAME_K3S_SECRET_NAME convention).
+    quiet: true
+
+- name: Require Bitwarden keys for every configured repository credential
+  ansible.builtin.assert:
+    that:
+      - item.name is defined
+      - item.name is match('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
+      - item.url | default('') | length > 0
+      # No userinfo at all on http(s); on ssh:// only a bare user name
+      # (ssh://git@host/...). A colon or %-escape in userinfo is a credential.
+      - item.url is not match('^https?://[^/@]*@')
+      - item.url is not match('^[a-z0-9+.-]+://[^/@]*[:%][^/@]*@')
+      - >-
+        (item.username_bws_key | default('') | length > 0)
+        or (item.password_bws_key | default('') | length > 0)
+        or (item.ssh_private_key_bws_key | default('') | length > 0)
+      - item.password is not defined
+      - item.username is not defined
+      - item.sshPrivateKey is not defined
+    fail_msg: >-
+      argocd_repositories entry {{ item.name | default('?') }} must name its
+      credentials by Bitwarden key (username_bws_key / password_bws_key /
+      ssh_private_key_bws_key). Inline credentials, including user:pass@ in the
+      URL, are refused.
+    quiet: true
+  loop: "{{ argocd_repositories }}"
+  loop_control:
+    label: "{{ item.name | default('?') }}"
+
+- name: Require a safe tailnet hostname, domain and tag set
+  ansible.builtin.assert:
+    that:
+      - argocd_tailscale_hostname is match('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
+      - argocd_tailscale_hostname not in argocd_tailscale_reserved_hostnames
+      - argocd_tailscale_tailnet_domain is match('^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$')
+      - argocd_tailscale_ingress_class == 'tailscale'
+      - argocd_tailscale_tags | length > 0
+      - (argocd_tailscale_tags | select('match', '^tag:[a-z0-9][-a-z0-9]*$') | list | length) == (argocd_tailscale_tags | length)
+      - (argocd_tailscale_tags | difference(argocd_tailscale_allowed_tags) | length) == 0
+      - (argocd_tailscale_proxy_class | length == 0) or (argocd_tailscale_proxy_class is match('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'))
+    fail_msg: >-
+      Tailnet exposure input rejected. Hostname must be a DNS label that is not
+      reserved ({{ argocd_tailscale_reserved_hostnames | join(', ') }}); the
+      tailnet domain must end in .ts.net; ingressClassName must be tailscale;
+      every tag in argocd_tailscale_tags must be tag:<name> and listed in
+      argocd_tailscale_allowed_tags (the tags the operator's tag owns in the
+      tailnet policy).
+    quiet: true
+  when: argocd_tailscale_expose_enabled | bool
+
+- name: Refuse any Tailscale Funnel annotation (tailnet-only by policy)
+  ansible.builtin.assert:
+    that:
+      - (argocd_tailscale_ingress_annotations.keys() | select('match', '^tailscale\.com/funnel$') | list | length) == 0
+    fail_msg: >-
+      tailscale.com/funnel is set in argocd_tailscale_ingress_annotations.
+      Funnel publishes the service to the public internet and is never allowed
+      for Argo CD in this repository.
+    quiet: true
+
+- name: Require bootstrap inputs only when the bootstrap app is enabled
+  ansible.builtin.assert:
+    that:
+      - argocd_bootstrap_repo_url | length > 0
+      - argocd_bootstrap_repo_url is not match('^https?://[^/@]*@')
+      - argocd_bootstrap_repo_url is not match('^[a-z0-9+.-]+://[^/@]*[:%][^/@]*@')
+      - argocd_bootstrap_path | length > 0
+      - argocd_bootstrap_name is match('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
+    fail_msg: >-
+      argocd_bootstrap_enabled needs argocd_bootstrap_repo_url and
+      argocd_bootstrap_path. Embedded credentials in the URL are refused;
+      private repositories use argocd_repositories (Bitwarden-backed).
+    quiet: true
+  when: argocd_bootstrap_enabled | bool
+
+- name: Render safe Helm values and merge the operator overrides
+  ansible.builtin.set_fact:
+    argocd_rendered_values: >-
+      {{ (lookup('ansible.builtin.template', 'values.yml.j2') | from_yaml)
+         | combine(argocd_helm_values | default({}), recursive=true) }}
+
+- name: Re-assert private exposure and secret ownership after the merge
+  ansible.builtin.assert:
+    that:
+      - (argocd_rendered_values.server.service.type | default('ClusterIP')) == 'ClusterIP'
+      - not (argocd_rendered_values.server.ingress.enabled | default(false) | bool)
+      - not (argocd_rendered_values.server.ingressGrpc.enabled | default(false) | bool)
+      - not (argocd_rendered_values.server.route.enabled | default(false) | bool)
+      - not (argocd_rendered_values.server.httproute.enabled | default(false) | bool)
+      - not (argocd_rendered_values.server.grpcroute.enabled | default(false) | bool)
+      - not (argocd_rendered_values.server.listenerset.enabled | default(false) | bool)
+      - not (argocd_rendered_values.applicationSet.ingress.enabled | default(false) | bool)
+      - not (argocd_rendered_values.configs.secret.createSecret | default(true) | bool)
+      - argocd_rendered_values.configs.secret.argocdServerAdminPassword is not defined
+      - argocd_rendered_values.configs.cm.url == argocd_url
+      - argocd_rendered_values.fullnameOverride == argocd_release_name
+    fail_msg: >-
+      argocd_helm_values tried to override a guarded key. argocd-server must
+      stay a ClusterIP Service with no chart Ingress/Route/Gateway resource
+      (tailnet exposure comes only from the Tailscale Ingress), argocd-secret
+      stays Ansible-owned (no admin hash in Helm values), and configs.cm.url
+      must equal {{ argocd_url }}.
+    quiet: true

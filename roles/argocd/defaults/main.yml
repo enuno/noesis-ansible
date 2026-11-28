@@ -1,0 +1,204 @@
+---
+# roles/argocd — Argo CD on an existing Kubernetes (upstream k8s or k3s)
+# cluster, exposed ONLY on the tailnet through the Tailscale Kubernetes
+# Operator, with every secret read from (and optionally escrowed to)
+# Bitwarden Secrets Manager.
+#
+# Prefix: argocd_  (inventory must use this exact prefix)
+#
+# Execution model: kubernetes.core runs on the Ansible CONTROL NODE and talks
+# to the API server named by argocd_kubeconfig + argocd_context. Nothing is
+# copied to a cluster node. See docs/argocd-k8s-runbook.md.
+
+# --- Master switch -----------------------------------------------------------
+# Default-off. With false the role ends the host on its first task: no
+# Bitwarden read, no cluster read, no cluster write.
+argocd_enabled: false
+
+# --- Target cluster ----------------------------------------------------------
+# Both REQUIRED. There is deliberately no default path and no default context:
+# the role must never fall back to whatever kubectl context is current.
+argocd_kubeconfig: ""
+argocd_context: ""
+# Declared flavor; preflight compares it with the nodes' kubeletVersion
+# (k3s reports "+k3s"). One of: k8s, k3s.
+argocd_cluster_flavor: ""
+argocd_cluster_flavors_supported:
+  - k8s
+  - k3s
+# Minimum API server minor version. The pinned chart declares
+# kubeVersion '>=1.25.0-0' (argo-cd 10.20.0 Chart.yaml).
+argocd_min_kube_minor: 25
+
+# --- Release -----------------------------------------------------------------
+argocd_namespace: argocd
+argocd_create_namespace: true
+argocd_release_name: argocd
+argocd_chart_ref: argo-cd
+argocd_chart_repo_url: https://argoproj.github.io/argo-helm
+# Pins. Source: https://argoproj.github.io/argo-helm/index.yaml (argo-cd
+# 10.20.0, created 2026-11-25, digest sha256:1b0a923d9deba35e...). appVersion
+# v3.6.3 is a non-prerelease GitHub release (published 2026-11-24).
+argocd_chart_version: "10.20.0"
+argocd_app_version: "v3.6.3"
+argocd_helm_wait: true
+argocd_helm_timeout: 600            # seconds; rendered as "<n>s" for Helm
+argocd_helm_atomic: true
+argocd_readiness_retries: 30
+argocd_readiness_delay: 10
+
+# Components. Readiness checks follow these switches.
+argocd_dex_enabled: false
+argocd_notifications_enabled: false
+argocd_applicationset_enabled: true
+
+# Free-form chart values merged (recursive) OVER the safe defaults rendered
+# from templates/values.yml.j2. The merged result is re-asserted afterwards, so
+# an override cannot switch the Service off ClusterIP, enable a chart Ingress,
+# or turn the chart back into the owner of argocd-secret.
+argocd_helm_values: {}
+
+# --- TLS mode behind the Tailscale proxy --------------------------------------
+# false (default): Tailscale terminates TLS; argocd-server runs with
+#   configs.params."server.insecure"="true" and the Ingress targets the
+#   Service port named "http" (80). This is the mode Argo CD documents for a
+#   TLS-terminating proxy.
+# true: argocd-server keeps its own (self-signed) TLS; the Ingress targets
+#   port "https" (443). The operator then proxies with https+insecure:// (it
+#   does NOT verify the backend certificate) — verified in tailscale
+#   v1.104.7 cmd/k8s-operator/ingress.go.
+argocd_server_backend_tls: false
+
+# --- Tailscale exposure ------------------------------------------------------
+argocd_tailscale_expose_enabled: true
+argocd_tailscale_hostname: argocd
+# REQUIRED when exposure is on: the tailnet's MagicDNS suffix (e.g.
+# tailxxxx.ts.net). Used for configs.cm.url and for validation.
+argocd_tailscale_tailnet_domain: ""
+argocd_tailscale_fqdn: "{{ argocd_tailscale_hostname }}.{{ argocd_tailscale_tailnet_domain }}"
+argocd_url: "https://{{ argocd_tailscale_fqdn }}"
+argocd_tailscale_ingress_name: argocd-server-tailscale
+argocd_tailscale_ingress_class: tailscale
+# Tags for the standalone ingress proxy device (tailscale.com/tags). Each tag
+# must be owned (tagOwners) by the operator's tag in the tailnet policy.
+argocd_tailscale_tags:
+  - "tag:k8s"
+# Tags the operator in THIS tailnet is known to be able to assign. The role
+# fails when argocd_tailscale_tags is not a subset. The role cannot read the
+# tailnet policy; keep this list in step with tagOwners by hand.
+argocd_tailscale_allowed_tags:
+  - "tag:k8s"
+# Optional ProxyClass name (tailscale.com/proxy-class). Empty = none.
+argocd_tailscale_proxy_class: ""
+# Extra Ingress annotations. Any tailscale.com/funnel key fails the play.
+argocd_tailscale_ingress_annotations: {}
+# Hostnames that must never be claimed (operator device, host devices, other
+# services). Claiming one hijacks that device identity.
+argocd_tailscale_reserved_hostnames:
+  - tailscale-operator
+  - noesis-praxis
+  - noesis-lab
+  - mcpjungle
+  - "n8n"
+  - radar
+  - gbrain
+
+# Tailscale operator prerequisite.
+argocd_tailscale_operator_namespace: tailscale
+argocd_tailscale_operator_deployment: operator
+argocd_tailscale_operator_crds:
+  - connectors.tailscale.com
+  - proxyclasses.tailscale.com
+  - proxygroups.tailscale.com
+# Optional, default-off install of the official operator chart, used only
+# when the operator is ABSENT. It never upgrades an existing operator.
+argocd_tailscale_operator_install: false
+argocd_tailscale_operator_release_name: tailscale-operator
+argocd_tailscale_operator_chart_ref: tailscale-operator
+argocd_tailscale_operator_chart_repo_url: https://pkgs.tailscale.com/helmcharts
+# Source: https://pkgs.tailscale.com/helmcharts/index.yaml (tailscale-operator
+# 1.104.7, created 2026-11-12, digest sha256:55d1df3c16b2ac18...).
+argocd_tailscale_operator_chart_version: "1.104.7"
+argocd_tailscale_operator_oauth_secret_name: operator-oauth
+argocd_tailscale_operator_tags:
+  - "tag:k8s-operator"
+
+# HTTPS probe of the tailnet URL from the control node. Runs only when the
+# control node is itself on the tailnet (tailscale status reports Running).
+argocd_tailscale_probe_enabled: true
+argocd_tailscale_cli: tailscale
+
+# --- Bitwarden Secrets Manager ----------------------------------------------
+# Repo convention (inventory/gbrain-k8s, roles/mcpjungle): one project,
+# keys SERVICE_NAME_K3S_SECRET_NAME. The access token comes from
+# BWS_ACCESS_TOKEN in the CONTROLLER environment; it is never a role variable,
+# never on argv, and never copied to the cluster.
+argocd_bws_project_id: ""
+# Optional: when set, the project must belong to this organization.
+argocd_bws_organization_id: ""
+# Interpreter that has bitwarden-sdk (requirements/argocd-controller.txt).
+argocd_bws_python: "{{ ansible_playbook_python }}"
+argocd_bws_helper: "{{ role_path }}/files/argocd_bws.py"
+# Logical name -> Bitwarden key. Key NAME is the identity; a key that matches
+# more than one record in the project fails closed.
+argocd_bws_secret_keys:
+  preflight: ARGOCD_K3S_BWS_PREFLIGHT
+  admin_password: ARGOCD_K3S_ADMIN_PASSWORD
+  admin_password_bcrypt: ARGOCD_K3S_ADMIN_PASSWORD_BCRYPT
+  admin_password_mtime: ARGOCD_K3S_ADMIN_PASSWORD_MTIME
+  server_secretkey: ARGOCD_K3S_SERVER_SECRETKEY
+  oidc_client_secret: ARGOCD_K3S_OIDC_CLIENT_SECRET
+  tailscale_oauth_client_id: TAILSCALE_K3S_OPERATOR_OAUTH_CLIENT_ID
+  tailscale_oauth_client_secret: TAILSCALE_K3S_OPERATOR_OAUTH_CLIENT_SECRET
+# Write path (default off). Escrows the chart-generated initial admin
+# password, its bcrypt hash and mtime when BWS holds no hash yet.
+argocd_bws_write_enabled: false
+argocd_bws_write_note: >-
+  Argo CD admin credential for release {{ argocd_release_name }} in namespace
+  {{ argocd_namespace }} ({{ argocd_url }}). Written by roles/argocd.
+# Separate gate: delete argocd-initial-admin-secret after a VERIFIED escrow.
+argocd_delete_initial_admin_secret: false
+
+# Delivery mechanism. Only "ansible" is implemented (see runbook: the
+# Bitwarden sm-operator is read-only, owns its whole Secret, and cannot set
+# the labels Argo CD requires).
+argocd_secrets_delivery: ansible
+
+# Optional OIDC client secret, delivered into argocd-secret under this key so
+# argocd-cm can reference it as "$<key>".
+argocd_oidc_enabled: false
+argocd_oidc_secret_key: oidc.argocd.clientSecret
+
+# Optional notifications secret: k8s key -> Bitwarden key.
+argocd_notifications_secret_items: {}
+
+# Optional Git repository credentials. Each item:
+#   name: <k8s Secret name>, url: <repo url>, type: git|helm,
+#   username_bws_key: <KEY>   (optional)
+#   password_bws_key: <KEY>   (optional)
+#   ssh_private_key_bws_key: <KEY>  (optional)
+# No credential value may appear in inventory.
+argocd_repositories: []
+
+# --- Optional bootstrap app-of-apps -----------------------------------------
+argocd_bootstrap_enabled: false
+argocd_bootstrap_name: bootstrap
+argocd_bootstrap_project: default
+argocd_bootstrap_repo_url: ""
+argocd_bootstrap_target_revision: HEAD
+argocd_bootstrap_path: ""
+argocd_bootstrap_destination_server: https://kubernetes.default.svc
+argocd_bootstrap_destination_namespace: "{{ argocd_namespace }}"
+argocd_bootstrap_automated: false
+
+# --- Removal -----------------------------------------------------------------
+# Remove refuses unless this is true for the run.
+argocd_remove_confirm: false
+# Separate opt-in: deleting the Argo CD CRDs deletes EVERY Application,
+# ApplicationSet and AppProject in the cluster.
+argocd_remove_crds: false
+argocd_remove_namespace: false
+argocd_crds:
+  - applications.argoproj.io
+  - applicationsets.argoproj.io
+  - appprojects.argoproj.io

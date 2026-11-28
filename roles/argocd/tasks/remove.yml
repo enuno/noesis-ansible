@@ -1,0 +1,130 @@
+---
+# Removal (playbooks/argocd-k8s.yml, tag argocd_remove). Refuses unless
+# argocd_remove_confirm=true for the run. Never touches Bitwarden: every
+# escrowed credential stays in the project. Never removes the Tailscale
+# operator, even one this role installed.
+#
+# Order: bootstrap Application -> Tailscale Ingress (this deletes the tailnet
+# device argocd.<tailnet>.ts.net) -> Helm release -> [CRDs, opt-in] ->
+# [namespace, opt-in].
+
+- name: Refuse removal without explicit confirmation
+  ansible.builtin.assert:
+    that:
+      - argocd_remove_confirm | bool
+    fail_msg: >-
+      Removal refused. Re-run with -e argocd_remove_confirm=true to uninstall
+      Argo CD release {{ argocd_release_name }} from {{ argocd_namespace }}
+      (context {{ argocd_context }}). Bitwarden is never modified.
+    quiet: true
+
+- name: Require an explicit target for removal
+  ansible.builtin.assert:
+    that:
+      - argocd_kubeconfig | length > 0
+      - argocd_context | length > 0
+    fail_msg: Set argocd_kubeconfig and argocd_context explicitly for removal.
+    quiet: true
+
+- name: Resolve the API server for the named context
+  kubernetes.core.k8s_cluster_info:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+  register: argocd_remove_cluster
+  changed_when: false
+
+- name: Check whether the Argo CD Application CRD is present
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    api_version: apiextensions.k8s.io/v1
+    kind: CustomResourceDefinition
+    name: applications.argoproj.io
+  register: argocd_remove_app_crd
+
+- name: Delete the bootstrap Application (no cascade; it carries no finalizer)
+  kubernetes.core.k8s:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    api_version: argoproj.io/v1alpha1
+    kind: Application
+    namespace: "{{ argocd_namespace }}"
+    name: "{{ argocd_bootstrap_name }}"
+    state: absent
+  when: argocd_remove_app_crd.resources | length == 1
+
+- name: Delete the Tailscale Ingress (removes the tailnet device)
+  kubernetes.core.k8s:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    api_version: networking.k8s.io/v1
+    kind: Ingress
+    namespace: "{{ argocd_namespace }}"
+    name: "{{ argocd_tailscale_ingress_name }}"
+    state: absent
+    wait: true
+    wait_timeout: "{{ argocd_helm_timeout | int }}"
+
+- name: Uninstall the Argo CD Helm release (CRDs are kept by the chart)
+  kubernetes.core.helm:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    release_name: "{{ argocd_release_name }}"
+    release_namespace: "{{ argocd_namespace }}"
+    release_state: absent
+    wait: true
+    timeout: "{{ argocd_helm_timeout }}s"
+
+- name: List remaining Argo CD Applications before any CRD deletion
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    api_version: argoproj.io/v1alpha1
+    kind: Application
+  register: argocd_remove_apps
+  when:
+    - argocd_remove_crds | bool
+    - argocd_remove_app_crd.resources | length == 1
+
+- name: Warn what CRD deletion will destroy
+  ansible.builtin.debug:
+    msg: >-
+      argocd_remove_crds=true: deleting {{ argocd_crds | join(', ') }} deletes
+      {{ argocd_remove_apps.resources | default([]) | length }} remaining
+      Application object(s) and every ApplicationSet/AppProject.
+  when: argocd_remove_crds | bool
+
+- name: Delete the Argo CD CRDs (opt-in; deletes all Applications)
+  kubernetes.core.k8s:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    api_version: apiextensions.k8s.io/v1
+    kind: CustomResourceDefinition
+    name: "{{ item }}"
+    state: absent
+  loop: "{{ argocd_crds }}"
+  when: argocd_remove_crds | bool
+
+- name: Delete the Argo CD namespace (opt-in; removes Ansible-delivered Secrets)
+  kubernetes.core.k8s:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    api_version: v1
+    kind: Namespace
+    name: "{{ argocd_namespace }}"
+    state: absent
+    wait: true
+    wait_timeout: "{{ argocd_helm_timeout | int }}"
+  when: argocd_remove_namespace | bool
+
+- name: Report what removal left in place
+  ansible.builtin.debug:
+    msg: >-
+      Removed release {{ argocd_release_name }} and Ingress
+      {{ argocd_tailscale_ingress_name }}. Kept: Bitwarden project
+      {{ argocd_bws_project_id | default('(unset)') }} (never modified);
+      the Tailscale operator;
+      {{ 'nothing else in the namespace' if argocd_remove_namespace | bool else
+         'namespace ' ~ argocd_namespace ~ ' and the Ansible-delivered Secrets (argocd-secret, repository and notifications Secrets)' }};
+      {{ 'no Argo CD CRDs' if argocd_remove_crds | bool else 'the Argo CD CRDs and any Application objects' }}.
+      Delete the stale tailnet device in the admin console if it lingers.

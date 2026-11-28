@@ -1,0 +1,71 @@
+---
+# Helm install/upgrade of the pinned argo-cd chart, then readiness of every
+# enabled component. Readiness probes are read-only k8s_info calls with
+# until/retries; they are skipped under --check because nothing was applied.
+
+- name: Install or upgrade the Argo CD Helm release
+  kubernetes.core.helm:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    release_name: "{{ argocd_release_name }}"
+    release_namespace: "{{ argocd_namespace }}"
+    chart_ref: "{{ argocd_chart_ref }}"
+    chart_repo_url: "{{ argocd_chart_repo_url }}"
+    chart_version: "{{ argocd_chart_version }}"
+    create_namespace: "{{ argocd_create_namespace | bool }}"
+    release_state: present
+    wait: "{{ argocd_helm_wait | bool }}"
+    timeout: "{{ argocd_helm_timeout }}s"
+    atomic: "{{ argocd_helm_atomic | bool }}"
+    release_values: "{{ argocd_rendered_values }}"
+  register: argocd_helm_release
+
+- name: Define the workloads that must become ready
+  ansible.builtin.set_fact:
+    argocd_workloads: >-
+      {{ [{'kind': 'Deployment', 'name': argocd_release_name ~ '-server'},
+          {'kind': 'Deployment', 'name': argocd_release_name ~ '-repo-server'},
+          {'kind': 'StatefulSet', 'name': argocd_release_name ~ '-application-controller'},
+          {'kind': 'Deployment', 'name': argocd_release_name ~ '-redis'}]
+         + ([{'kind': 'Deployment', 'name': argocd_release_name ~ '-applicationset-controller'}]
+            if (argocd_applicationset_enabled | bool) else [])
+         + ([{'kind': 'Deployment', 'name': argocd_release_name ~ '-dex-server'}]
+            if (argocd_dex_enabled | bool) else [])
+         + ([{'kind': 'Deployment', 'name': argocd_release_name ~ '-notifications-controller'}]
+            if (argocd_notifications_enabled | bool) else []) }}
+
+- name: Wait for each Argo CD workload to report all replicas ready
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    api_version: apps/v1
+    kind: "{{ item.kind }}"
+    namespace: "{{ argocd_namespace }}"
+    name: "{{ item.name }}"
+  register: argocd_workload_status
+  until:
+    - argocd_workload_status.resources | length == 1
+    - (argocd_workload_status.resources[0].status.readyReplicas | default(0) | int)
+      >= (argocd_workload_status.resources[0].spec.replicas | default(1) | int)
+    - (argocd_workload_status.resources[0].status.observedGeneration | default(0) | int)
+      >= (argocd_workload_status.resources[0].metadata.generation | default(1) | int)
+  retries: "{{ argocd_readiness_retries }}"
+  delay: "{{ argocd_readiness_delay }}"
+  loop: "{{ argocd_workloads }}"
+  loop_control:
+    label: "{{ item.kind }}/{{ item.name }}"
+  when: not ansible_check_mode
+
+- name: Assert argocd-server is still a private ClusterIP Service
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    api_version: v1
+    kind: Service
+    namespace: "{{ argocd_namespace }}"
+    name: "{{ argocd_release_name }}-server"
+  register: argocd_server_service
+  failed_when: >-
+    (argocd_server_service.resources | length != 1)
+    or (argocd_server_service.resources[0].spec.type != 'ClusterIP')
+  when: not ansible_check_mode

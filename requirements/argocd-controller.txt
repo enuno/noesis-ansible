@@ -1,0 +1,16 @@
+# Controller-side Python for playbooks/argocd-k8s.yml (roles/argocd).
+# Install into the interpreter that runs controller-local tasks
+# (inventory/argocd-k8s sets ansible_python_interpreter to
+# ansible_playbook_python; override argocd_bws_python if bitwarden-sdk lives in
+# another venv, as roles/hermes_agent_helm does).
+#
+#   kubernetes  - required by kubernetes.core (k8s, k8s_info, k8s_cluster_info);
+#                 33.1.0 is the repo's existing pin
+#                 (roles/unifi_mcp/requirements-controller.txt); 37.0.3 is
+#                 current on PyPI.
+#   PyYAML      - kubernetes.core and from_yaml on the controller.
+#   bitwarden-sdk - files/argocd_bws.py; 2.1.0 matches the repo pin and the
+#                 installed bws 2.1.0 CLI.
+kubernetes>=33.1.0,<38.0.0
+PyYAML>=6.0.1,<7.0.0
+bitwarden-sdk==2.1.0

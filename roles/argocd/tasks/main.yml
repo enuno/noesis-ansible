@@ -1,0 +1,57 @@
+---
+# roles/argocd entry point. Ordering is a safety contract:
+#   inputs (no I/O) -> cluster preflight (read-only) -> Bitwarden preflight
+#   (read-only) -> [optional operator install] -> secret delivery -> Helm
+#   install + readiness -> escrow write-back (gated) -> tailnet exposure ->
+#   bootstrap app (gated) -> validation (read-only).
+# Nothing mutates the cluster until both preflights have passed.
+# Removal is NOT reachable from here: use tasks_from: remove.yml (see
+# playbooks/argocd-k8s.yml, tag argocd_remove).
+
+- name: Stop here unless Argo CD is explicitly enabled (default-off no-op)
+  ansible.builtin.meta: end_host
+  when: not (argocd_enabled | bool)
+  tags: [argocd, argocd_install, argocd_tailscale, argocd_secrets, argocd_validate]
+
+- name: Validate role inputs (no cluster or Bitwarden I/O)
+  ansible.builtin.import_tasks: validate-inputs.yml
+  tags: [argocd, argocd_install, argocd_tailscale, argocd_secrets, argocd_validate]
+
+- name: Preflight the target cluster (read-only)
+  ansible.builtin.import_tasks: preflight-cluster.yml
+  tags: [argocd, argocd_install, argocd_tailscale, argocd_secrets, argocd_validate]
+
+- name: Preflight and read Bitwarden Secrets Manager (read-only)
+  ansible.builtin.import_tasks: secrets-read.yml
+  tags: [argocd, argocd_install, argocd_tailscale, argocd_secrets, argocd_validate]
+
+- name: Install the Tailscale operator when absent (opt-in)
+  ansible.builtin.import_tasks: tailscale-operator.yml
+  when: argocd_tailscale_operator_install | bool
+  tags: [argocd, argocd_tailscale]
+
+- name: Deliver Bitwarden secrets into Kubernetes Secrets
+  ansible.builtin.import_tasks: secrets-deliver.yml
+  tags: [argocd, argocd_install, argocd_secrets]
+
+- name: Install or upgrade Argo CD with Helm and wait for readiness
+  ansible.builtin.import_tasks: install.yml
+  tags: [argocd, argocd_install]
+
+- name: Escrow the generated admin credential to Bitwarden (opt-in)
+  ansible.builtin.import_tasks: secrets-writeback.yml
+  tags: [argocd, argocd_install, argocd_secrets]
+
+- name: Expose argocd-server on the tailnet through the Tailscale Ingress
+  ansible.builtin.import_tasks: expose.yml
+  when: argocd_tailscale_expose_enabled | bool
+  tags: [argocd, argocd_tailscale]
+
+- name: Create the bootstrap app-of-apps Application (opt-in)
+  ansible.builtin.import_tasks: bootstrap.yml
+  when: argocd_bootstrap_enabled | bool
+  tags: [argocd, argocd_install]
+
+- name: Validate the deployment (read-only)
+  ansible.builtin.import_tasks: validate.yml
+  tags: [argocd, argocd_validate, argocd_tailscale]

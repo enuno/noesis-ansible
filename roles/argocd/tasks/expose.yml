@@ -1,0 +1,57 @@
+---
+# Tailnet-only exposure: one standalone Tailscale L7 Ingress in front of the
+# ClusterIP argocd-server Service. The operator provisions a proxy
+# StatefulSet in its own namespace and a Let's Encrypt certificate for
+# https://<hostname>.<tailnet>.ts.net (tls.hosts[0] sets the device name;
+# a rule host must equal it or be empty — tailscale v1.104.7
+# cmd/k8s-operator/ingress.go). No LoadBalancer, NodePort, public Ingress or
+# Funnel is ever created.
+
+- name: Compose the Ingress annotations
+  ansible.builtin.set_fact:
+    argocd_ingress_annotations: >-
+      {{ argocd_tailscale_ingress_annotations
+         | combine({'tailscale.com/tags': argocd_tailscale_tags | join(',')})
+         | combine({'tailscale.com/proxy-class': argocd_tailscale_proxy_class}
+                   if argocd_tailscale_proxy_class | length > 0 else {}) }}
+
+- name: Refuse Funnel in the final annotation set
+  ansible.builtin.assert:
+    that:
+      - (argocd_ingress_annotations.keys() | select('match', '^tailscale\.com/funnel$') | list | length) == 0
+    fail_msg: Tailscale Funnel is never enabled for Argo CD.
+    quiet: true
+
+- name: Check that the requested ProxyClass exists
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    api_version: tailscale.com/v1alpha1
+    kind: ProxyClass
+    name: "{{ argocd_tailscale_proxy_class }}"
+  register: argocd_proxy_class
+  failed_when: argocd_proxy_class.resources | length != 1
+  when: argocd_tailscale_proxy_class | length > 0
+
+- name: Apply the Tailscale Ingress for argocd-server
+  kubernetes.core.k8s:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    state: present
+    template: tailscale-ingress.yml.j2
+
+- name: Read the Ingress back and refuse any Funnel annotation on the live object
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    api_version: networking.k8s.io/v1
+    kind: Ingress
+    namespace: "{{ argocd_namespace }}"
+    name: "{{ argocd_tailscale_ingress_name }}"
+  register: argocd_ingress_live
+  failed_when: >-
+    (argocd_ingress_live.resources | length != 1)
+    or ((argocd_ingress_live.resources[0].metadata.annotations | default({})).keys()
+        | select('match', '^tailscale\.com/funnel$') | list | length > 0)
+    or (argocd_ingress_live.resources[0].spec.ingressClassName != 'tailscale')
+  when: not ansible_check_mode

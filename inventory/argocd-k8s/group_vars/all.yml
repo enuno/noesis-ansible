@@ -1,0 +1,49 @@
+---
+# Argo CD on Kubernetes. Safe to commit: no credentials, no kubeconfig content.
+# Secrets come from Bitwarden Secrets Manager at run time (ARGOCD_K3S_*,
+# TAILSCALE_K3S_*); the machine-account token comes from BWS_ACCESS_TOKEN in
+# the controller environment for the run only.
+
+# Execution: controller-local. The interpreter must have kubernetes, PyYAML
+# and bitwarden-sdk (requirements/argocd-controller.txt).
+ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+# Default-off. Pass -e argocd_enabled=true per approved run.
+argocd_enabled: false
+
+# Target cluster. REQUIRED and deliberately empty: set both to a kubeconfig
+# the controller identity can read and a context declared in it. The role
+# refuses to guess and never uses the current kubectl context.
+argocd_kubeconfig: ""
+argocd_context: ""
+argocd_cluster_flavor: k3s
+
+argocd_namespace: argocd
+argocd_release_name: argocd
+argocd_chart_version: "10.20.0"
+argocd_app_version: "v3.6.3"
+
+# Tailnet. Domain from the repo's existing inventories
+# (inventory/gbrain-k8s/group_vars/all.yml, roles/tailscale_k8s defaults).
+argocd_tailscale_hostname: argocd
+argocd_tailscale_tailnet_domain: tailf99a0.ts.net
+argocd_tailscale_tags:
+  - "tag:k8s"
+argocd_tailscale_allowed_tags:
+  - "tag:k8s"
+# roles/tailscale_k8s installs the operator with fullnameOverride
+# tailscale-operator (templates/values-tailscale-operator.yml.j2), so its
+# Deployment is not the upstream default name "operator".
+argocd_tailscale_operator_namespace: tailscale
+argocd_tailscale_operator_deployment: tailscale-operator
+argocd_tailscale_operator_install: false
+
+# Bitwarden Secrets Manager: the repo's standing project
+# (roles/gbrain_k8s, roles/mcpjungle, roles/hermes_agent_helm defaults).
+argocd_bws_project_id: "72974d0e-81af-4678-bab7-b46000985859"
+argocd_bws_organization_id: "93331de5-fa6e-44ab-8aee-b3840034e681"
+argocd_bws_write_enabled: false
+argocd_delete_initial_admin_secret: false
+
+argocd_bootstrap_enabled: false
+argocd_remove_confirm: false

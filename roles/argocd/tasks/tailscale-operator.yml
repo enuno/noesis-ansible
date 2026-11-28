@@ -1,0 +1,116 @@
+---
+# OPTIONAL (argocd_tailscale_operator_install=true): install the official
+# tailscale-operator chart, pinned, ONLY when the preflight found no ready
+# operator. An existing operator (for example the one roles/tailscale_k8s
+# manages from the vendored chart) is never upgraded or reconfigured here.
+#
+# OAuth client credentials come from Bitwarden and are delivered as the
+# pre-created Secret the chart mounts (oauthSecretVolume); they never appear
+# in Helm values, argv, or the release history. Upstream's documented
+# `--set-string oauth.clientSecret=...` would put the secret on argv.
+
+- name: Report that an existing Tailscale operator is left untouched
+  ansible.builtin.debug:
+    msg: >-
+      Tailscale operator already present and ready in
+      {{ argocd_tailscale_operator_namespace }}; skipping install (this role
+      never upgrades an operator it did not find missing).
+  when: argocd_tailscale_operator_present | bool
+
+- name: Install the Tailscale operator because it is absent
+  when: not (argocd_tailscale_operator_present | bool)
+  block:
+    - name: Require the Bitwarden-held OAuth client credentials
+      ansible.builtin.assert:
+        that:
+          - argocd_bws['values']['tailscale_oauth_client_id'] | default('') | length > 0
+          - argocd_bws['values']['tailscale_oauth_client_secret'] | default('') | length > 0
+        fail_msg: >-
+          {{ argocd_bws_secret_keys.tailscale_oauth_client_id }} and
+          {{ argocd_bws_secret_keys.tailscale_oauth_client_secret }} must exist
+          in Bitwarden project {{ argocd_bws_project_id }} before the operator
+          can be installed.
+        quiet: true
+
+    - name: Create the operator namespace (privileged PSA; proxies need it)
+      kubernetes.core.k8s:
+        kubeconfig: "{{ argocd_kubeconfig }}"
+        context: "{{ argocd_context }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ argocd_tailscale_operator_namespace }}"
+            labels:
+              pod-security.kubernetes.io/enforce: privileged
+              pod-security.kubernetes.io/audit: restricted
+
+    - name: Deliver the operator OAuth Secret from Bitwarden
+      kubernetes.core.k8s:
+        kubeconfig: "{{ argocd_kubeconfig }}"
+        context: "{{ argocd_context }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          type: Opaque
+          metadata:
+            name: "{{ argocd_tailscale_operator_oauth_secret_name }}"
+            namespace: "{{ argocd_tailscale_operator_namespace }}"
+            labels:
+              app.kubernetes.io/managed-by: ansible-argocd
+          data:
+            client_id: "{{ argocd_bws['values']['tailscale_oauth_client_id'] | b64encode }}"
+            client_secret: "{{ argocd_bws['values']['tailscale_oauth_client_secret'] | b64encode }}"
+      no_log: true
+      diff: false
+
+    - name: Install the pinned tailscale-operator chart
+      kubernetes.core.helm:
+        kubeconfig: "{{ argocd_kubeconfig }}"
+        context: "{{ argocd_context }}"
+        release_name: "{{ argocd_tailscale_operator_release_name }}"
+        release_namespace: "{{ argocd_tailscale_operator_namespace }}"
+        chart_ref: "{{ argocd_tailscale_operator_chart_ref }}"
+        chart_repo_url: "{{ argocd_tailscale_operator_chart_repo_url }}"
+        chart_version: "{{ argocd_tailscale_operator_chart_version }}"
+        create_namespace: false
+        release_state: present
+        wait: true
+        timeout: "{{ argocd_helm_timeout }}s"
+        atomic: true
+        release_values:
+          # Names the Deployment exactly what preflight and the readiness wait
+          # look for. The chart default is "operator"; roles/tailscale_k8s
+          # (and inventory/argocd-k8s) use "tailscale-operator".
+          fullnameOverride: "{{ argocd_tailscale_operator_deployment }}"
+          installCRDs: true
+          oauthSecretVolume:
+            secret:
+              secretName: "{{ argocd_tailscale_operator_oauth_secret_name }}"
+          operatorConfig:
+            defaultTags: "{{ argocd_tailscale_operator_tags }}"
+          proxyConfig:
+            defaultTags: "{{ argocd_tailscale_tags | join(',') }}"
+
+    - name: Wait for the operator Deployment to become ready
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ argocd_kubeconfig }}"
+        context: "{{ argocd_context }}"
+        api_version: apps/v1
+        kind: Deployment
+        namespace: "{{ argocd_tailscale_operator_namespace }}"
+        name: "{{ argocd_tailscale_operator_deployment }}"
+      register: argocd_ts_operator_wait
+      until:
+        - argocd_ts_operator_wait.resources | length == 1
+        - (argocd_ts_operator_wait.resources[0].status.readyReplicas | default(0) | int) >= 1
+      retries: "{{ argocd_readiness_retries }}"
+      delay: "{{ argocd_readiness_delay }}"
+      when: not ansible_check_mode
+
+    - name: Record that the operator is now present
+      ansible.builtin.set_fact:
+        argocd_tailscale_operator_present: true
+      when: not ansible_check_mode
