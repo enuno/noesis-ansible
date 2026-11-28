@@ -251,6 +251,18 @@ cases = [
     ("user:pass@ repo URL refused",
      {"argocd_repositories": [{"name": "r", "url": "https://u:p@git.example/r.git", "password_bws_key": "K"}]},
      "Bitwarden key"),
+    ("percent-encoded userinfo refused",
+     {"argocd_repositories": [{"name": "r", "url": "https://user%3Apass@git.example/r.git", "password_bws_key": "K"}]},
+     "Bitwarden key"),
+    ("token-only https userinfo refused",
+     {"argocd_repositories": [{"name": "r", "url": "https://ghp_token@github.com/o/r.git", "password_bws_key": "K"}]},
+     "Bitwarden key"),
+    ("ssh user:pass refused",
+     {"argocd_repositories": [{"name": "r", "url": "ssh://git:pw@git.example/r.git", "ssh_private_key_bws_key": "K"}]},
+     "Bitwarden key"),
+    ("bootstrap URL userinfo refused",
+     {"argocd_bootstrap_enabled": True, "argocd_bootstrap_path": "apps",
+      "argocd_bootstrap_repo_url": "https://u%40x@git.example/r.git"}, "Embedded credentials"),
     ("sm-operator delivery refused", {"argocd_secrets_delivery": "sm-operator"}, "read-only"),
     ("'latest' chart refused", {"argocd_chart_version": "latest"}, "exact pins"),
     ("empty context refused", {"argocd_context": ""}, "never falls back"),
@@ -264,7 +276,15 @@ for label, overrides, needle in cases:
                        name="vi-" + str(abs(hash(label)) % 10 ** 8))
     check(label, rc != 0 and needle in out, out[-600:])
 
-rendered = json.load(open(os.path.join(SCRATCH, "rendered-values.json")))
+rendered_path = os.path.join(SCRATCH, "rendered-values.json")
+if not os.path.exists(rendered_path):
+    print("FATAL: baseline validate-inputs produced no rendered values; later sections depend on it")
+    sys.exit(1)
+rendered = json.load(open(rendered_path))
+rc, out = run_play([role_tasks("validate-inputs.yml")], dict(BASE_VARS, argocd_repositories=[
+    {"name": "r", "url": "ssh://git@github.com/enuno/gitops.git", "ssh_private_key_bws_key": "K"}]),
+    verbose="", name="vi-sshuser")
+check("ssh://git@ bare user name accepted", rc == 0, out[-600:])
 check("values: ClusterIP", rendered["server"]["service"]["type"] == "ClusterIP")
 check("values: server.insecure true (Tailscale terminates TLS)", rendered["configs"]["params"]["server.insecure"] == "true")
 check("values: url is the tailnet URL", rendered["configs"]["cm"]["url"] == "https://argocd.tail0000.ts.net")
@@ -273,8 +293,9 @@ check("values: dex off by default", rendered["dex"]["enabled"] is False)
 check("values: fullnameOverride", rendered["fullnameOverride"] == "argocd")
 rc, out = run_play([role_tasks("validate-inputs.yml"), dump_values],
                    dict(BASE_VARS, argocd_server_backend_tls=True), verbose="", name="vi-tls")
-rendered_tls = json.load(open(os.path.join(SCRATCH, "rendered-values.json")))
-check("backend-TLS mode keeps server.insecure false", rc == 0 and rendered_tls["configs"]["params"]["server.insecure"] == "false")
+rendered_tls = json.load(open(rendered_path)) if rc == 0 else {}
+check("backend-TLS mode keeps server.insecure false",
+      rc == 0 and rendered_tls["configs"]["params"]["server.insecure"] == "false", out[-600:])
 
 # ---------------------------------------------------------------------------
 print("\n== helm template of the pinned chart with the role's values ==")
@@ -295,16 +316,17 @@ else:
     check("rendered: no Ingress/HTTPRoute/GRPCRoute", not any(k in ("Ingress", "HTTPRoute", "GRPCRoute", "ListenerSet")
                                                               for k, _ in kinds))
     check("rendered: chart does not own argocd-secret", ("Secret", "argocd-secret") not in kinds)
-    cmd_params = [d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "argocd-cmd-params-cm"][0]
-    check("rendered: server.insecure 'true'", cmd_params["data"]["server.insecure"] == "true")
-    cm = [d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "argocd-cm"][0]
-    check("rendered: argocd-cm url", cm["data"]["url"] == "https://argocd.tail0000.ts.net")
+    cmd_params = next((d for d in docs if d["kind"] == "ConfigMap"
+                       and d["metadata"]["name"] == "argocd-cmd-params-cm"), {"data": {}})
+    check("rendered: server.insecure 'true'", cmd_params["data"].get("server.insecure") == "true")
+    cm = next((d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "argocd-cm"), {"data": {}})
+    check("rendered: argocd-cm url", cm["data"].get("url") == "https://argocd.tail0000.ts.net")
     for kind, name in [("Deployment", "argocd-server"), ("Deployment", "argocd-repo-server"),
                        ("StatefulSet", "argocd-application-controller"), ("Deployment", "argocd-redis"),
                        ("Deployment", "argocd-applicationset-controller")]:
         check("rendered: %s/%s matches readiness name" % (kind, name), (kind, name) in kinds)
     check("rendered: dex absent by default", ("Deployment", "argocd-dex-server") not in kinds)
-    server_svc = [d for d in svc if d["metadata"]["name"] == "argocd-server"][0]
+    server_svc = next((d for d in svc if d["metadata"]["name"] == "argocd-server"), {"spec": {"ports": []}})
     check("rendered: argocd-server has ports named http and https",
           {p.get("name") for p in server_svc["spec"]["ports"]} >= {"http", "https"})
     with open(os.path.join(SCRATCH, "rendered-manifests.yml"), "w") as fh:
@@ -486,6 +508,12 @@ rc, out = run_play([upsert, check_fail], dict(wb_vars, argocd_bws_write_enabled=
                    name="wb-off")
 check("write disabled sends nothing", rc == 0 and "skipping" in out.lower())
 
+closed = task_by_name(writeback, "Fail closed when escrow was enabled but could not run")
+rc, out = run_play([upsert, closed], dict(wb_vars, argocd_live_hash_present=False), mock_env, verbose="",
+                   name="wb-nohash")
+check("escrow enabled but hash not yet written fails closed", rc != 0 and "re-run once it is Ready" in out, out[-600:])
+check("no secret value in output (escrow not ready)", SENTINEL not in out)
+
 print("\n== initial-secret cleanup gate (MOCK helper) ==")
 wb_doc = load(writeback)
 escrow_block = [t_ for t_ in wb_doc if t_.get("name") == "Escrow the generated admin credential"][0]
@@ -563,6 +591,37 @@ class FakeClient:
 
     def secrets(self):
         return self._s
+
+
+def real_sdk_signatures():
+    """Signatures of the real bitwarden-sdk SecretsClient, read from an
+    interpreter that has it (ARGOCD_TEST_BWS_PYTHON or the repo's known
+    controller venv). None when no such interpreter exists."""
+    candidates = [os.environ.get("ARGOCD_TEST_BWS_PYTHON", ""),
+                  os.path.expanduser("~/.local/share/noesis-unifi-controller-venv/bin/python")]
+    probe = ("import inspect, json, bitwarden_sdk.bitwarden_client as c\n"
+             "print(json.dumps({n: [p for p in inspect.signature(getattr(c.SecretsClient, n)).parameters]"
+             " for n in ('get', 'list', 'create', 'update')}))")
+    for py in candidates:
+        if py and os.path.exists(py):
+            proc = subprocess.run([py, "-c", probe], capture_output=True, text=True)
+            if proc.returncode == 0:
+                return json.loads(proc.stdout)
+    return None
+
+
+real_sigs = real_sdk_signatures()
+if real_sigs is None:
+    skip("fake SDK signatures match bitwarden-sdk", "no interpreter with bitwarden-sdk found")
+else:
+    import inspect
+    for name in ("get", "list", "create", "update"):
+        fake = [p for p in inspect.signature(getattr(FakeSecrets, name)).parameters]
+        check("fake SDK %s() has the real arity" % name, len(fake) == len(real_sigs[name]),
+              "fake %s vs real %s" % (fake, real_sigs[name]))
+    check("real update() is (organization_id, id, key, value, note, project_ids)",
+          real_sigs["update"] == ["self", "organization_id", "id", "key", "value", "note", "project_ids"],
+          real_sigs["update"])
 
 
 def call(request, records):
