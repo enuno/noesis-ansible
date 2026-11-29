@@ -211,6 +211,14 @@
   check_mode: false
   no_log: true
 
+- name: Load n8n Sandbox Service credentials from Bitwarden
+  ansible.builtin.include_tasks:
+    file: sandbox-secrets.yml
+    apply:
+      tags: [n8n, k8s, sandbox]
+  when: n8n_k8s_sandbox_enabled | bool
+  tags: [n8n, k8s, sandbox]
+
 - name: Build runtime Secret definition from escrowed values
   ansible.builtin.set_fact:
     n8n_k8s_secret_definition:
@@ -236,6 +244,16 @@
         N8N_PROTOCOL: https
   no_log: true
 
+- name: Add the Sandbox Service API key to the n8n runtime Secret
+  ansible.builtin.set_fact:
+    n8n_k8s_secret_definition: >-
+      {{ n8n_k8s_secret_definition | combine(
+        {'stringData': n8n_k8s_secret_definition.stringData | combine(
+          {'N8N_SANDBOX_SERVICE_API_KEY': n8n_k8s_sandbox_api_key})},
+        recursive=True) }}
+  no_log: true
+  when: n8n_k8s_sandbox_enabled | bool
+
 - name: Create n8n namespace
   kubernetes.core.k8s:
     kubeconfig: "{{ n8n_k8s_kubeconfig }}"
@@ -257,6 +275,14 @@
     apply: true
     definition: "{{ n8n_k8s_secret_definition }}"
   no_log: true
+
+- name: Install and configure the n8n Sandbox Service
+  ansible.builtin.include_tasks:
+    file: sandbox-install.yml
+    apply:
+      tags: [n8n, k8s, sandbox]
+  when: n8n_k8s_sandbox_enabled | bool
+  tags: [n8n, k8s, sandbox]
 
 - name: Deliver starter kit demo data to Kubernetes
   kubernetes.core.k8s:
@@ -370,6 +396,41 @@
       {{ n8n_k8s_runner_image_digest }} for the task runner).
       The release must run exactly the images this role pinned.
   when: not ansible_check_mode
+
+- name: Verify n8n can reach the Sandbox Service and execute a temporary sandbox
+  kubernetes.core.k8s_exec:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    namespace: "{{ n8n_k8s_namespace }}"
+    pod: "{{ n8n_k8s_pods.resources[0].metadata.name }}"
+    container: "{{ n8n_k8s_release_name }}-main"
+    command: >-
+      node -e '(async()=>{
+      const b=process.env.N8N_SANDBOX_SERVICE_URL,k=process.env.N8N_SANDBOX_SERVICE_API_KEY,h={"X-Api-Key":k,"Content-Type":"application/json"};
+      let id;
+      try{
+      const get=async p=>fetch(b+p,{headers:h});
+      let r=await get("/healthz");if(!r.ok)throw Error("health");
+      r=await get("/admin/runners");if(!r.ok)throw Error("runners");
+      if(!(await r.json()).runners.some(x=>x.healthy&&x.capacity_total>0))throw Error("runner");
+      r=await fetch(b+"/sandboxes",{method:"POST",headers:h,body:JSON.stringify({ephemeral:true,egress:"none"})});
+      if(!r.ok)throw Error("create");id=(await r.json()).id;if(!id)throw Error("create id");
+      r=await fetch(b+`/sandboxes/${id}/executions`,{method:"POST",headers:h,body:JSON.stringify({command:"printf n8n-sandbox-smoke-ok",timeout_ms:120000})});
+      if(!r.ok)throw Error("exec");
+      const events=(await r.text()).trim().split(/\r?\n/).filter(Boolean).map(x=>JSON.parse(x));
+      const e=events.find(x=>x.type==="exit"),out=events.filter(x=>x.type==="stdout").map(x=>x.data).join("").trim();
+      if(!e||!e.success||out!=="n8n-sandbox-smoke-ok")throw Error("execution");
+      console.log("sandbox-smoke-ok");
+      }finally{if(id)await fetch(b+`/sandboxes/${id}`,{method:"DELETE",headers:h}).catch(()=>{})}
+      })().catch(e=>{console.error("sandbox smoke failed: "+e.message);process.exitCode=1})'
+  register: n8n_k8s_sandbox_smoke
+  retries: 5
+  delay: 15
+  until: n8n_k8s_sandbox_smoke.rc | default(1) == 0
+  changed_when: false
+  when:
+    - n8n_k8s_sandbox_enabled | bool
+    - not ansible_check_mode
 
 - name: Wait for the starter kit workloads
   kubernetes.core.k8s_info:

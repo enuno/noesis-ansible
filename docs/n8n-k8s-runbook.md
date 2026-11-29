@@ -74,6 +74,71 @@ Bitwarden project: `72974d0e-81af-4678-bab7-b46000985859` (`noosphere`). The dep
 
 Values are never committed. The playbook requires both records to exist before Helm installation.
 
+## n8n Sandbox Service
+
+The deployment pins the `n8n-sandbox-service` OCI chart `0.12.0`
+(digest `sha256:0839f21544f16c0307cbd00e19f13ef75ebd702779bfd7c29cc48e063c4dcc14`;
+chart `appVersion` 1.15.0) and runs service images `1.16.0`
+(commit `61b2b2dc515daa892e651519cb8ce0ddd8730345`, tag `service/v1.16.0`).
+The API, runner, and sandbox images use their Docker Hub multi-arch index
+SHA-256 digests from that release. The cert-manager chart is pinned to `v1.21.3`
+and its OCI digest.
+
+The API and runner are installed in the separate `n8n-sandbox` namespace. The
+API is ClusterIP-only; NetworkPolicy admits HTTP only from the n8n Pod. The
+n8n Deployment receives `N8N_INSTANCE_AI_SANDBOX_ENABLED=true`, provider
+`n8n-sandbox`, the private service URL, and `N8N_SANDBOX_SERVICE_API_KEY` from
+`n8n-secrets`. Bitwarden records in project `72974d0e-81af-4678-bab7-b46000985859`:
+
+- `N8N_K3S_DEFAULT_SANDBOX_API_KEY`
+- `N8N_K3S_DEFAULT_SANDBOX_RUNNER_REGISTRATION_TOKEN`
+- `N8N_K3S_DEFAULT_SANDBOX_RUNNER_API_KEY`
+
+The role creates missing records using the Bitwarden SDK with random values;
+existing records are verified and never rotated implicitly. It also creates a
+private cert-manager CA and four automatically renewed mTLS certificates for
+the API and runner control planes. No TLS cert/key material is embedded in
+Helm values.
+
+This cluster runs Kubernetes `1.37.1+k3s1` on a single Ubuntu `26.04.1` node,
+with containerd `2.3.4-k3s1` and no Sysbox runtime. The upstream Sysbox
+quickstart only documents Kubernetes `1.32`–`1.35`, supported Ubuntu releases
+through `24.04`, and a dedicated node pool. The role default is therefore
+`n8n_k8s_sandbox_isolation: sysbox`; this site's inventory opts into the
+documented privileged runner (`acknowledgePrivileged: true`) confined to
+`n8n-sandbox`. Kubernetes user namespaces (`hostUsers: false`) were tried and
+rejected on this node: inner dockerd cannot mount `/sys/kernel/security` or
+create cgroup dirs, so the runner never listens on `:8080`. Privileged
+isolation therefore runs in the host user namespace. This does not make the
+runner equivalent to Sysbox or Firecracker:
+an escape from the privileged runner can still compromise the node. The n8n
+instance is publicly reachable, so keep the Sandbox Service API private and do
+not expose its Ingress or runner ports. The K3s configuration does not disable
+its NetworkPolicy controller (only Traefik and ServiceLB are disabled). The
+node's unprivileged user namespace support is enabled
+(`kernel.unprivileged_userns_clone=1`, `user.max_user_namespaces=57310`).
+
+Preflight resource evidence from the target node at apply time: 4 vCPU and
+about 16 GiB RAM. CPU requests were 1727m (43%) and memory requests 4663Mi
+(29%); about 7 GiB RAM was available and the root filesystem had about 54 GiB
+free. This release adds roughly 95m CPU / 480 MiB memory requests for the API,
+runner, and cert-manager controllers. The current n8n Deployment is
+single-replica `Recreate`; the rollout briefly interrupts n8n while the pod
+is replaced.
+
+The runner is bounded to two concurrent sandboxes, 512 MiB and 100% of one CPU
+per sandbox, 256 PIDs, and an 8 GiB Docker-data `emptyDir`. Per-sandbox XFS disk
+quotas remain disabled because upstream documents that they do not work with
+Kubernetes user namespaces. The application must still be tested under actual
+resource load; the node had only about 174m CPU request headroom before this
+addition.
+
+n8n's current setup guide recommends Daytona for production and describes
+self-hosting the Sandbox Service as an advanced local-development/testing
+option. This installation follows the operator-approved in-cluster privileged
+alternative. n8n Assistant still requires a model-provider API key, which is
+configured separately in n8n.
+
 ## Deploy
 
 ```bash

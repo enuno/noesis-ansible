@@ -26,6 +26,15 @@ n8n_k8s_starter_kit_demo_data_enabled: true
 n8n_k8s_starter_kit_postgres_enabled: false
 n8n_k8s_starter_kit_postgres_adopt: false
 
+# Self-hosted n8n Sandbox Service. This single-node k3s 1.37 / Ubuntu 26.04
+# host cannot install Sysbox (upstream documents k8s 1.32-1.35 and Ubuntu
+# through 24.04, plus a dedicated node pool). Inventory therefore opts into
+# the documented privileged runner with Kubernetes user namespaces. The API
+# stays ClusterIP-only; NetworkPolicy permits the n8n pod as its HTTP caller.
+n8n_k8s_sandbox_enabled: true
+n8n_k8s_sandbox_isolation: privileged
+n8n_k8s_sandbox_acknowledge_privileged: true
+
 # ---------------------------------------------------------------------------
 # Public access: n8n.hashgrid.net -> 31.97.209.57 (Cloudflare-proxied)
 # ---------------------------------------------------------------------------

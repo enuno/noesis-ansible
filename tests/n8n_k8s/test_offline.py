@@ -145,6 +145,50 @@ check("secret values are never logged",
       "no_log: true" in tasks)
 check("encryption key is not hardcoded in the repo",
       "N8N_ENCRYPTION_KEY:" not in values_tpl)
+check("sandbox is default-off at the role layer",
+      defaults["n8n_k8s_sandbox_enabled"] is False)
+check("deployment inventory opts the sandbox service in",
+      yaml.safe_load(inv).get("n8n_k8s_sandbox_enabled") is True)
+check("sandbox API key uses the established Bitwarden key convention",
+      defaults["n8n_k8s_sandbox_api_bw_key"] == "N8N_K3S_DEFAULT_SANDBOX_API_KEY")
+check("sandbox mTLS tokens use the established Bitwarden key convention",
+      defaults["n8n_k8s_sandbox_registration_bw_key"].startswith("N8N_K3S_DEFAULT_")
+      and defaults["n8n_k8s_sandbox_runner_api_bw_key"].startswith("N8N_K3S_DEFAULT_"))
+check("sandbox source commit and chart/app versions are pinned",
+      defaults["n8n_k8s_sandbox_source_version"] == "61b2b2dc515daa892e651519cb8ce0ddd8730345"
+      and defaults["n8n_k8s_sandbox_chart_version"] == "0.12.0"
+      and defaults["n8n_k8s_sandbox_chart_digest"] == (
+          "sha256:0839f21544f16c0307cbd00e19f13ef75ebd702779bfd7c29cc48e063c4dcc14")
+      and defaults["n8n_k8s_sandbox_chart_app_version"] == "1.15.0"
+      and defaults["n8n_k8s_sandbox_app_version"] == "1.16.0")
+check("sandbox isolation defaults to sysbox and privileged is inventory opt-in",
+      defaults["n8n_k8s_sandbox_isolation"] == "sysbox"
+      and defaults["n8n_k8s_sandbox_acknowledge_privileged"] is False
+      and yaml.safe_load(inv).get("n8n_k8s_sandbox_isolation") == "privileged"
+      and yaml.safe_load(inv).get("n8n_k8s_sandbox_acknowledge_privileged") is True)
+check("sandbox images and cert-manager chart are digest pinned",
+      all(re.match(r"^sha256:[0-9a-f]{64}$", defaults[k]) for k in (
+          "n8n_k8s_sandbox_api_image_index_digest",
+          "n8n_k8s_sandbox_runner_image_index_digest",
+          "n8n_k8s_sandbox_container_image_index_digest",
+          "n8n_k8s_cert_manager_chart_digest")))
+check("sandbox image tags are derived from their multi-arch index digests",
+      all(defaults[k + "_image_tag"].strip().startswith("{{ n8n_k8s_sandbox_app_version }}@{{")
+          and defaults[k + "_image_tag"].strip().endswith("_image_index_digest }}")
+          for k in ("n8n_k8s_sandbox_api", "n8n_k8s_sandbox_runner", "n8n_k8s_sandbox_container")))
+sandbox_ensure_script = read(os.path.join(ROLE, "files", "bw_ensure_sandbox_secrets.py"))
+sandbox_secret_tasks = read(os.path.join(ROLE, "tasks", "sandbox-secrets.yml"))
+check("sandbox credentials are generated and written through the SDK",
+      "secrets.token_urlsafe(32)" in sandbox_ensure_script
+      and "client.secrets().create(" in sandbox_ensure_script)
+check("SDK helper keeps values in memory and never prints them",
+      "print(value" not in sandbox_ensure_script
+      and "stdout.write(value" not in sandbox_ensure_script
+      and "no_log: true" in sandbox_secret_tasks)
+check("sandbox credential write is controller-local and gated in check mode",
+      "delegate_to: localhost" in sandbox_secret_tasks
+      and "N8N_SANDBOX_BW_DRY_RUN" in sandbox_secret_tasks
+      and "ansible_check_mode | ternary('true', 'false')" in sandbox_secret_tasks)
 
 print("\n== values template ==")
 check("image tag comes from the pinned variable",
@@ -176,6 +220,8 @@ def _ansible_bool(value):
 # the starter kit partial, and a loaderless Environment raises TemplateNotFound.
 env = Environment(loader=FileSystemLoader(os.path.join(ROLE, "templates")))
 env.filters["bool"] = _ansible_bool
+env.filters["to_json"] = lambda value: json.dumps(value)
+env.globals["lookup"] = lambda kind, name: os.environ.get(name, "") if kind == "env" else None
 
 
 def render_values(**overrides):
@@ -204,6 +250,8 @@ def render_values(**overrides):
 rendered_values = render_values()
 check("values template renders with the role defaults",
       "{{" not in rendered_values, rendered_values[:200])
+check("sandbox environment is absent when the role default is off",
+      "N8N_INSTANCE_AI_SANDBOX_ENABLED" not in rendered_values)
 values_file = os.path.join(REPO, "tests", "n8n_k8s", ".rendered-values.yml")
 with open(values_file, "w") as fh:
     fh.write(rendered_values)
@@ -228,6 +276,85 @@ if render.returncode == 0:
           "{{" not in out)
 os.remove(values_file)
 
+print("\n== sandbox-enabled n8n values render against the pinned chart ==")
+sandbox_values = render_values(n8n_k8s_sandbox_enabled=True)
+sandbox_values_file = os.path.join(REPO, "tests", "n8n_k8s", ".rendered-sandbox-values.yml")
+with open(sandbox_values_file, "w") as fh:
+    fh.write(sandbox_values)
+sandbox_render = helm("template", "n8n", ref, "--version", CHART_VERSION,
+                      "-n", "n8n", "-f", sandbox_values_file)
+check("sandbox-enabled values render", sandbox_render.returncode == 0,
+      sandbox_render.stderr[-300:] if sandbox_render.returncode else "")
+check("sandbox-enabled environment is emitted only for the n8n deployment",
+      "N8N_INSTANCE_AI_SANDBOX_ENABLED" in sandbox_render.stdout
+      and "N8N_SANDBOX_SERVICE_URL" in sandbox_render.stdout)
+if sandbox_render.returncode == 0:
+    sandbox_docs = [d for d in yaml.safe_load_all(sandbox_render.stdout) if d]
+    main_deployment = next((d for d in sandbox_docs
+                            if d.get("kind") == "Deployment"
+                            and d.get("metadata", {}).get("name") == "n8n-main"), None)
+    check("n8n main Deployment is present in sandbox-enabled render",
+          main_deployment is not None)
+    if main_deployment:
+        sandbox_env_map = {item["name"]: item for item in
+                           main_deployment["spec"]["template"]["spec"]["containers"][0].get("env", [])}
+        check("n8n Assistant selects the n8n-sandbox provider",
+              sandbox_env_map.get("N8N_INSTANCE_AI_SANDBOX_PROVIDER", {}).get("value") == "n8n-sandbox")
+        check("n8n sandbox API URL is private cluster DNS",
+              sandbox_env_map.get("N8N_SANDBOX_SERVICE_URL", {}).get("value")
+              == defaults["n8n_k8s_sandbox_api_url"].replace(
+                  "{{ n8n_k8s_sandbox_fullname }}", defaults["n8n_k8s_sandbox_fullname"]
+              ).replace("{{ n8n_k8s_sandbox_namespace }}", defaults["n8n_k8s_sandbox_namespace"]))
+        key_ref = sandbox_env_map.get("N8N_SANDBOX_SERVICE_API_KEY", {}).get("valueFrom", {}).get("secretKeyRef", {})
+        check("n8n sandbox API key comes from the runtime Secret",
+              key_ref.get("name") == defaults["n8n_k8s_secret_name"]
+              and key_ref.get("key") == "N8N_SANDBOX_SERVICE_API_KEY")
+    check("n8n chart render contains no sandbox API key value",
+          "n8n_k8s_sandbox_api_key" not in sandbox_render.stdout)
+os.remove(sandbox_values_file)
+
+print("\n== sandbox chart renders with the role values ==")
+SANDBOX_CHART_REF = defaults["n8n_k8s_sandbox_chart_ref"]
+SANDBOX_CHART_DIGEST = defaults["n8n_k8s_sandbox_chart_digest"]
+SANDBOX_CHART_VERSION = defaults["n8n_k8s_sandbox_chart_version"]
+sandbox_chart_values = env.get_template("sandbox-values.yml.j2").render(
+    **{**defaults, "n8n_k8s_sandbox_isolation": "privileged",
+       "n8n_k8s_sandbox_acknowledge_privileged": True,
+       "n8n_k8s_sandbox_api_image_tag": "%s@%s" % (
+           defaults["n8n_k8s_sandbox_app_version"],
+           defaults["n8n_k8s_sandbox_api_image_index_digest"]),
+       "n8n_k8s_sandbox_runner_image_tag": "%s@%s" % (
+           defaults["n8n_k8s_sandbox_app_version"],
+           defaults["n8n_k8s_sandbox_runner_image_index_digest"]),
+       "n8n_k8s_sandbox_container_image_tag": "%s@%s" % (
+           defaults["n8n_k8s_sandbox_app_version"],
+           defaults["n8n_k8s_sandbox_container_image_index_digest"])})
+check("sandbox values template has no unresolved markers", "{{" not in sandbox_chart_values)
+sandbox_chart_file = os.path.join(REPO, "tests", "n8n_k8s", ".rendered-sandbox-chart.yml")
+with open(sandbox_chart_file, "w") as fh:
+    fh.write(sandbox_chart_values)
+sandbox_chart_ref = "%s@%s" % (SANDBOX_CHART_REF, SANDBOX_CHART_DIGEST)
+sandbox_chart_render = helm("template", "n8n-sandbox-service", sandbox_chart_ref,
+                            "--version", SANDBOX_CHART_VERSION,
+                            "-n", "n8n-sandbox", "-f", sandbox_chart_file)
+check("sandbox chart helm template renders", sandbox_chart_render.returncode == 0,
+      sandbox_chart_render.stderr[-400:] if sandbox_chart_render.returncode else "")
+if sandbox_chart_render.returncode == 0:
+    sout = sandbox_chart_render.stdout
+    check("sandbox chart renders privileged runner",
+          "privileged: true" in sout)
+    check("privileged isolation does not force Kubernetes user namespaces",
+          "hostUsers: false" not in sout)
+    check("sandbox API Service stays ClusterIP", "type: ClusterIP" in sout)
+    check("sandbox chart renders pinned image digests",
+          defaults["n8n_k8s_sandbox_api_image_index_digest"] in sout
+          and defaults["n8n_k8s_sandbox_runner_image_index_digest"] in sout)
+    check("sandbox NetworkPolicy admits the n8n namespace",
+          "kubernetes.io/metadata.name: n8n" in sout)
+    check("sandbox chart does not enable Ingress",
+          "kind: Ingress" not in sout)
+os.remove(sandbox_chart_file)
+
 print("\n== deployment target is explicit ==")
 check("playbook targets the n8n group", "hosts: n8n_k8s" in playbook)
 check("playbook is standalone, not wired into master-stack",
@@ -236,6 +363,48 @@ check("kubeconfig and context are required",
       "n8n_k8s_kubeconfig" in playbook and "n8n_k8s_context" in playbook)
 check("inventory keeps the n8n hostname",
       "n8n_k8s_hostname: n8n" in inv)
+sandbox_install = read(os.path.join(ROLE, "tasks", "sandbox-install.yml"))
+sandbox_preflight = read(os.path.join(ROLE, "tasks", "sandbox-oci-preflight.yml"))
+sandbox_values_tpl = read(os.path.join(ROLE, "templates", "sandbox-values.yml.j2"))
+check("sandbox installation is a gated task file included by the role",
+      "file: sandbox-install.yml" in tasks and "n8n_k8s_sandbox_enabled | bool" in tasks)
+check("sandbox chart is pinned by OCI digest rather than a git checkout",
+      "n8n_k8s_sandbox_chart_ref }}@{{ n8n_k8s_sandbox_chart_digest" in sandbox_install
+      and "n8n_k8s_sandbox_source_dir" not in sandbox_install
+      and "n8n_k8s_sandbox_chart_digest" in sandbox_preflight)
+check("privileged acknowledgement is inventory-gated",
+      "n8n_k8s_sandbox_acknowledge_privileged" in sandbox_preflight
+      and "acknowledgePrivileged:" in sandbox_values_tpl)
+check("sysbox path still requests Kubernetes user namespaces",
+      "hostUsers: false" in sandbox_values_tpl)
+check("PSA privileged exception is confined to the separate sandbox namespace",
+      "pod-security.kubernetes.io/enforce: privileged" in sandbox_install
+      and "n8n_k8s_sandbox_namespace != n8n_k8s_namespace" in sandbox_preflight)
+check("sandbox API stays ClusterIP-only with n8n-only HTTP ingress policy",
+      "type: ClusterIP" in sandbox_values_tpl
+      and "httpIngressFrom:" in sandbox_values_tpl
+      and "kubernetes.io/metadata.name" in sandbox_values_tpl
+      and "enabled: false" in sandbox_values_tpl)
+check("sandbox runner and API have bounded resources and sandbox capacity",
+      "n8n_k8s_sandbox_capacity" in sandbox_values_tpl
+      and "n8n_k8s_sandbox_docker_data_size" in sandbox_values_tpl
+      and "n8n_k8s_sandbox_runner_memory_limit" in sandbox_values_tpl)
+check("sandbox auth Secret keys are explicit names, not chart placeholders",
+      "runnerApiKey: runner-api-key" in sandbox_values_tpl
+      and "runner-api-key:" in sandbox_install)
+check("live API and runner containers are verified against their index digests",
+      "n8n_k8s_sandbox_api_image_index_digest" in sandbox_install
+      and "n8n_k8s_sandbox_runner_image_index_digest" in sandbox_install
+      and "containerStatuses" in sandbox_install
+      and "imageID" in sandbox_install)
+check("API key is stored in the n8n runtime Secret and the sandbox Secret",
+      "N8N_SANDBOX_SERVICE_API_KEY" in tasks
+      and "runner-registration-token" in sandbox_install
+      and "runner-api-keys" in sandbox_install)
+check("post-deploy smoke test creates, executes and deletes an ephemeral sandbox",
+      "n8n-sandbox-smoke-ok" in tasks
+      and "ephemeral:true" in tasks
+      and "method:\"DELETE\"" in tasks)
 
 print("\n== starter kit: defaults are restrictive, inventory opts in ==")
 inv_vars = yaml.safe_load(inv)

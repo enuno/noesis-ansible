@@ -57,6 +57,21 @@ config:
     - name: N8N_PROXY_HOPS
       value: "{{ n8n_k8s_proxy_hops | int }}"
 {% endif %}
+{% if n8n_k8s_sandbox_enabled | bool %}
+    # n8n Assistant and agents use the in-cluster Sandbox Service API. The
+    # API remains ClusterIP-only; only the n8n Pod is admitted by its policy.
+    - name: N8N_INSTANCE_AI_SANDBOX_ENABLED
+      value: "true"
+    - name: N8N_INSTANCE_AI_SANDBOX_PROVIDER
+      value: n8n-sandbox
+    - name: N8N_SANDBOX_SERVICE_URL
+      value: "{{ n8n_k8s_sandbox_api_url }}"
+    - name: N8N_SANDBOX_SERVICE_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: "{{ n8n_k8s_secret_name }}"
+          key: N8N_SANDBOX_SERVICE_API_KEY
+{% endif %}
 {% if n8n_k8s_starter_kit_enabled | bool %}
 {% if n8n_k8s_starter_kit_ollama_enabled | bool %}
     # Upstream's .env exports OLLAMA_HOST into the n8n container so the Ollama

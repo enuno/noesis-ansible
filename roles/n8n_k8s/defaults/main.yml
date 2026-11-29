@@ -67,6 +67,9 @@ n8n_k8s_runner_bw_key: N8N_K3S_DEFAULT_RUNNERS_AUTH_TOKEN
 n8n_k8s_bitwarden_project_id: "72974d0e-81af-4678-bab7-b46000985859"
 n8n_k8s_bws_path: /usr/local/bin/bws
 n8n_k8s_bws_access_token: ""
+# Controller-local isolated runner for the Bitwarden SDK write helper. Values
+# never enter command arguments; the SDK sends them in authenticated requests.
+n8n_k8s_uv_path: "{{ lookup('env', 'HOME') }}/.local/bin/uv"
 n8n_k8s_secret_name: n8n-secrets
 n8n_k8s_tailscale_ingress_enabled: true
 n8n_k8s_tailscale_ingress_class: tailscale
@@ -157,3 +160,76 @@ n8n_k8s_starter_kit_postgres_bw_key: N8N_K3S_DEFAULT_POSTGRES_PASSWORD
 n8n_k8s_starter_kit_demo_data_enabled: true
 n8n_k8s_starter_kit_demo_data_configmap: n8n-starter-kit-demo-data
 n8n_k8s_starter_kit_import_backoff_limit: 3
+
+# ---------------------------------------------------------------------------
+# n8n Sandbox Service (n8n Assistant / shared sandbox API)
+# ---------------------------------------------------------------------------
+# Default isolation is upstream Sysbox. Privileged Docker-in-Docker is a
+# documented fallback for clusters that cannot install Sysbox; it is opt-in
+# via inventory and must never inherit the n8n namespace's restricted PSA.
+n8n_k8s_sandbox_enabled: false
+n8n_k8s_sandbox_isolation: sysbox
+n8n_k8s_sandbox_acknowledge_privileged: false
+n8n_k8s_sandbox_namespace: n8n-sandbox
+n8n_k8s_sandbox_release_name: n8n-sandbox-service
+n8n_k8s_sandbox_fullname: n8n-sandbox-service
+n8n_k8s_sandbox_source_repo: https://github.com/n8n-io/n8n-sandbox-service.git
+n8n_k8s_sandbox_source_tag: service/v1.16.0
+n8n_k8s_sandbox_source_version: 61b2b2dc515daa892e651519cb8ce0ddd8730345
+n8n_k8s_sandbox_chart_ref: oci://ghcr.io/n8n-io/n8n-sandbox-service/n8n-sandbox-service
+n8n_k8s_sandbox_chart_version: "0.12.0"
+n8n_k8s_sandbox_chart_digest: "sha256:0839f21544f16c0307cbd00e19f13ef75ebd702779bfd7c29cc48e063c4dcc14"
+# Chart 0.12.0 still declares appVersion 1.15.0; image.tag runs 1.16.0.
+n8n_k8s_sandbox_chart_app_version: "1.15.0"
+n8n_k8s_sandbox_app_version: "1.16.0"
+n8n_k8s_sandbox_node_name: noesis-praxis
+n8n_k8s_sandbox_api_url: "http://{{ n8n_k8s_sandbox_fullname }}-api.{{ n8n_k8s_sandbox_namespace }}.svc.cluster.local:8080"
+n8n_k8s_sandbox_api_bw_key: N8N_K3S_DEFAULT_SANDBOX_API_KEY
+n8n_k8s_sandbox_registration_bw_key: N8N_K3S_DEFAULT_SANDBOX_RUNNER_REGISTRATION_TOKEN
+n8n_k8s_sandbox_runner_api_bw_key: N8N_K3S_DEFAULT_SANDBOX_RUNNER_API_KEY
+n8n_k8s_sandbox_auth_secret: n8n-sandbox-auth
+n8n_k8s_sandbox_ca_issuer: n8n-sandbox-ca-issuer
+n8n_k8s_sandbox_selfsigned_issuer: n8n-sandbox-selfsigned
+n8n_k8s_sandbox_ca_certificate: n8n-sandbox-ca
+n8n_k8s_sandbox_api_image_repository: n8nio/n8n-sandbox-service-api
+n8n_k8s_sandbox_api_image_index_digest: "sha256:334724118cbc5235a73a69efa71cde50f85d1ac3b72c16785dd930d500d00a32"
+n8n_k8s_sandbox_api_image_tag: >-
+  {{ n8n_k8s_sandbox_app_version }}@{{ n8n_k8s_sandbox_api_image_index_digest }}
+n8n_k8s_sandbox_runner_image_repository: n8nio/n8n-sandbox-service-runner-dind
+n8n_k8s_sandbox_runner_image_index_digest: "sha256:e03ae162f9503d8c68180a1dc0539f82ba425a5d79d033e45d90f350cd6ca732"
+n8n_k8s_sandbox_runner_image_tag: >-
+  {{ n8n_k8s_sandbox_app_version }}@{{ n8n_k8s_sandbox_runner_image_index_digest }}
+n8n_k8s_sandbox_container_image_repository: n8nio/n8n-sandbox-service-sandbox
+n8n_k8s_sandbox_container_image_index_digest: "sha256:4b48ced73cc65df87bffcfde7a5a36a8739989d39afe6859eb5a12442ff18535"
+n8n_k8s_sandbox_container_image_tag: >-
+  {{ n8n_k8s_sandbox_app_version }}@{{ n8n_k8s_sandbox_container_image_index_digest }}
+
+n8n_k8s_cert_manager_chart_ref: oci://quay.io/jetstack/charts/cert-manager
+n8n_k8s_cert_manager_chart_version: "v1.21.3"
+n8n_k8s_cert_manager_chart_digest: "sha256:e482675aec32862d323a9218293ff7de81192337998615e4378c56498473f240"
+n8n_k8s_cert_manager_release_name: cert-manager
+n8n_k8s_cert_manager_namespace: cert-manager
+
+# This is a deliberately small single-node runner: two sandboxes at 512 MiB
+# each, bounded by the runner's memory/cpu and an 8 GiB Docker-data emptyDir.
+# The upstream chart's XFS per-sandbox quotas are disabled because its docs
+# state those quotas do not work with Kubernetes user namespaces.
+n8n_k8s_sandbox_capacity: "2"
+n8n_k8s_sandbox_max_sandboxes: "2"
+n8n_k8s_sandbox_memory_mb: "512"
+n8n_k8s_sandbox_cpu_percent: "100"
+n8n_k8s_sandbox_pids_max: "256"
+n8n_k8s_sandbox_docker_data_size: 8Gi
+n8n_k8s_sandbox_api_storage_size: 1Gi
+n8n_k8s_sandbox_api_cpu_request: 25m
+n8n_k8s_sandbox_api_memory_request: 128Mi
+n8n_k8s_sandbox_api_cpu_limit: 500m
+n8n_k8s_sandbox_api_memory_limit: 512Mi
+n8n_k8s_sandbox_runner_cpu_request: 50m
+n8n_k8s_sandbox_runner_memory_request: 256Mi
+n8n_k8s_sandbox_runner_cpu_limit: 1500m
+n8n_k8s_sandbox_runner_memory_limit: 1536Mi
+n8n_k8s_sandbox_cert_duration: 2160h
+n8n_k8s_sandbox_cert_renew_before: 360h
+n8n_k8s_sandbox_ca_duration: 8760h
+n8n_k8s_sandbox_ca_renew_before: 720h
