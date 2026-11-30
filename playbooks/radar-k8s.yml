@@ -30,6 +30,24 @@
           - radar_k8s_kubeconfig | length > 0
           - radar_k8s_context | length > 0
         fail_msg: radar_k8s_kubeconfig and radar_k8s_context must be explicit.
+    - name: Detect Argo CD ownership of the Radar release
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ radar_k8s_kubeconfig }}"
+        context: "{{ radar_k8s_context }}"
+        api_version: argoproj.io/v1alpha1
+        kind: Application
+        namespace: argocd
+        name: radar-noesis-lab
+      register: radar_argocd_ownership
+      changed_when: false
+    - name: Refuse Ansible reconciliation after Argo CD handoff
+      ansible.builtin.assert:
+        that:
+          - radar_argocd_ownership.resources | length == 0
+        fail_msg: >-
+          Argo CD Application argocd/radar-noesis-lab owns the Radar release.
+          Do not run the Ansible Helm role while that Application exists;
+          see noesis-gitops/docs/radar-helm-upgrade.md for the handoff.
   roles:
     - role: radar_k8s
       tags: [radar, k8s, deploy]
