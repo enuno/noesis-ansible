@@ -211,6 +211,51 @@
   check_mode: false
   no_log: true
 
+- name: Read the starter kit PostgreSQL password id from Bitwarden project
+  ansible.builtin.shell: >-
+    set -o pipefail;
+    {{ n8n_k8s_bws_path }} secret list {{ n8n_k8s_bitwarden_project_id }} -o table |
+    awk '$2 == "{{ n8n_k8s_starter_kit_postgres_bw_key }}" && !found {print $1; found=1}'
+  args:
+    executable: /bin/bash
+  # Same drain-the-table reason as the encryption probe above.
+  environment:
+    BWS_ACCESS_TOKEN: "{{ n8n_k8s_bws_access_token | default(lookup('env', 'BWS_ACCESS_TOKEN'), true) }}"
+  register: n8n_k8s_postgres_id
+  changed_when: false
+  check_mode: false
+  no_log: true
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - n8n_k8s_starter_kit_postgres_enabled | bool
+
+- name: Require the starter kit PostgreSQL password to be escrowed
+  # The postgres Deployment reads POSTGRES_PASSWORD from the runtime Secret;
+  # without the record the pod sits in CreateContainerConfigError and the
+  # starter kit wait times out instead of naming the cause.
+  ansible.builtin.assert:
+    that: n8n_k8s_postgres_id.stdout | default('') | trim | length > 0
+    fail_msg: >-
+      n8n_k8s_starter_kit_postgres_enabled is on but Bitwarden record
+      {{ n8n_k8s_starter_kit_postgres_bw_key }} is missing from the approved
+      project. Escrow it before enabling the starter kit PostgreSQL.
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - n8n_k8s_starter_kit_postgres_enabled | bool
+
+- name: Fetch the starter kit PostgreSQL password from Bitwarden
+  ansible.builtin.command:
+    argv: ["{{ n8n_k8s_bws_path }}", secret, get, "{{ n8n_k8s_postgres_id.stdout | trim }}", -o, json]
+  environment:
+    BWS_ACCESS_TOKEN: "{{ n8n_k8s_bws_access_token | default(lookup('env', 'BWS_ACCESS_TOKEN'), true) }}"
+  register: n8n_k8s_postgres_record
+  changed_when: false
+  check_mode: false
+  no_log: true
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - n8n_k8s_starter_kit_postgres_enabled | bool
+
 - name: Load n8n Sandbox Service credentials from Bitwarden
   ansible.builtin.include_tasks:
     file: sandbox-secrets.yml
@@ -253,6 +298,18 @@
         recursive=True) }}
   no_log: true
   when: n8n_k8s_sandbox_enabled | bool
+
+- name: Add the starter kit PostgreSQL password to the n8n runtime Secret
+  ansible.builtin.set_fact:
+    n8n_k8s_secret_definition: >-
+      {{ n8n_k8s_secret_definition | combine(
+        {'stringData': n8n_k8s_secret_definition.stringData | combine(
+          {'POSTGRES_PASSWORD': (n8n_k8s_postgres_record.stdout | from_json).value})},
+        recursive=True) }}
+  no_log: true
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - n8n_k8s_starter_kit_postgres_enabled | bool
 
 - name: Create n8n namespace
   kubernetes.core.k8s:
@@ -499,17 +556,36 @@
     - n8n_k8s_starter_kit_demo_data_enabled | bool
     - not ansible_check_mode
 
-- name: Require the demo workflow to be present in the instance
+- name: Require the starter kit import to have landed or deliberately skipped
+  # The import hook skips on purpose when the instance already holds
+  # workflows (upgrades, or an operator who deleted the demo but kept their
+  # own). So "no demo workflow" is only a failure when the instance has NO
+  # workflows at all: then the hook ran against an empty instance and its own
+  # post-import check should have imported the demo.
   ansible.builtin.assert:
-    that: "'srOnR8PAY3u4RSwb' in n8n_k8s_starter_kit_workflow_ids.stdout"
+    that: >-
+      n8n_k8s_starter_kit_workflow_ids.stdout_lines
+      | select('match', '^[A-Za-z0-9]{16}$') | list | length > 0
     fail_msg: >-
-      The starter kit demo workflow (srOnR8PAY3u4RSwb) is not in the instance.
-      The post-upgrade import hook either did not run or skipped because the
-      instance already had workflows; read the Job's logs before re-running.
+      The instance has no workflows after the starter kit import hook ran, so
+      the demo workflow (srOnR8PAY3u4RSwb) did not land. Read the
+      n8n-starter-kit-import Job's logs before re-running.
   when:
     - n8n_k8s_starter_kit_enabled | bool
     - n8n_k8s_starter_kit_demo_data_enabled | bool
     - not ansible_check_mode
+
+- name: Report a deliberately skipped demo import
+  ansible.builtin.debug:
+    msg: >-
+      The starter kit demo workflow (srOnR8PAY3u4RSwb) is not in the instance
+      because the import hook skips instances that already have workflows.
+      Import it by hand if it is wanted.
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - n8n_k8s_starter_kit_demo_data_enabled | bool
+    - not ansible_check_mode
+    - "'srOnR8PAY3u4RSwb' not in n8n_k8s_starter_kit_workflow_ids.stdout"
 
 - name: Apply Tailscale Connector only when explicitly requested
   kubernetes.core.k8s:

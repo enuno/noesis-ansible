@@ -384,6 +384,23 @@ check("inventory sets 2 hops (Cloudflare edge, then nginx)",
 check("proxy hops render only when above zero",
       "n8n_k8s_proxy_hops | int > 0" in values_tpl)
 
+print("\n== review fixes (PR #12) ==")
+fw_del = [x for x in all_tasks if "Remove this role's unrestricted origin rules" in x.get("name", "")]
+check("restricting removes this role's earlier allow-from-anywhere rules",
+      len(fw_del) == 1 and fw_del[0]["community.general.ufw"].get("delete") is True
+      and fw_del[0].get("loop") == ["80", "443"]
+      and "n8n_public_edge_firewall_comment" in str(fw_del[0].get("when")))
+check("the unrestricted rules are removed only after the Cloudflare allows exist",
+      idx("Allow Cloudflare ranges") < idx("Remove this role's unrestricted origin rules"))
+renew = [x for x in all_tasks if x.get("name") == "Record the nginx reload hook in the renewal config"]
+check("the renewal reload hook is enforced on every run, not only at issuance",
+      len(renew) == 1
+      and renew[0]["ansible.builtin.lineinfile"]["line"] == "renew_hook = /bin/systemctl reload nginx"
+      and "cert_stat" not in str(renew[0].get("when")))
+health = next((x for x in all_tasks if x.get("name", "").startswith("Verify the edge serves n8n")), {})
+check("staging skips only certificate trust in the health check",
+      "'--insecure' if n8n_public_edge_acme_staging | bool" in str(health.get("ansible.builtin.command", {}).get("argv")))
+
 print("\n== summary ==")
 print("passed=%d failed=%d" % (passes, len(failures)))
 if failures:

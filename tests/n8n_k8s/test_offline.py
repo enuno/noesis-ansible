@@ -607,6 +607,28 @@ if sk_render.returncode == 0:
           "ingressClassName: tailscale" in sk_render.stdout)
 os.remove(sk_file)
 
+print("\n== review fixes (PR #12) ==")
+_k8s_tasks = yaml.safe_load(tasks)
+_by_name = {x.get("name"): x for x in _k8s_tasks}
+_pg = ["Read the starter kit PostgreSQL password id from Bitwarden project",
+       "Fetch the starter kit PostgreSQL password from Bitwarden",
+       "Add the starter kit PostgreSQL password to the n8n runtime Secret"]
+check("the starter kit PostgreSQL password is fetched and merged into the Secret",
+      all(n in _by_name for n in _pg)
+      and "POSTGRES_PASSWORD" in str(_by_name.get(_pg[2], {}).get("ansible.builtin.set_fact")))
+check("every PostgreSQL password task is no_log",
+      all(_by_name.get(n, {}).get("no_log") is True for n in _pg))
+check("the PostgreSQL password is read only when the kit's postgres is on",
+      all("n8n_k8s_starter_kit_postgres_enabled | bool" in _by_name.get(n, {}).get("when", [])
+          for n in _pg))
+check("the password is merged before the Secret is delivered",
+      [x.get("name") for x in _k8s_tasks].index(_pg[2])
+      < [x.get("name") for x in _k8s_tasks].index("Deliver escrowed secrets to Kubernetes"))
+_demo = _by_name.get("Require the starter kit import to have landed or deliberately skipped", {})
+check("the demo assertion accepts the hook's deliberate skip",
+      "srOnR8PAY3u4RSwb" not in str(_demo.get("ansible.builtin.assert", {}).get("that"))
+      and "Require the demo workflow to be present in the instance" not in _by_name)
+
 print("\n== summary ==")
 print("passed=%d failed=%d" % (passes, len(failures)))
 if failures:

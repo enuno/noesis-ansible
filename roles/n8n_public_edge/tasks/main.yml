@@ -172,6 +172,37 @@
       this host.
   when: not ansible_check_mode
 
+- name: Read the certbot renewal config
+  ansible.builtin.stat:
+    path: /etc/letsencrypt/renewal/{{ n8n_public_edge_fqdn }}.conf
+  register: n8n_public_edge_renewal_conf
+  check_mode: false
+  when: n8n_public_edge_cert_final.stat.exists
+
+- name: Require a renewal config for the certificate
+  ansible.builtin.assert:
+    that: n8n_public_edge_renewal_conf.stat.exists
+    fail_msg: >-
+      {{ n8n_public_edge_cert_dir }} exists but certbot has no renewal config
+      for {{ n8n_public_edge_fqdn }}, so certbot.timer will never renew it.
+      Re-issue through this role (remove the certificate lineage first).
+  when: n8n_public_edge_cert_final.stat.exists
+
+- name: Record the nginx reload hook in the renewal config
+  # Issuance passes --deploy-hook, which certbot stores as `renew_hook`. That
+  # only happens on the issuing run; a certificate that already existed
+  # (earlier revision, manual or staging issuance) would renew without ever
+  # reloading nginx, which keeps serving the old chain until it expires.
+  ansible.builtin.lineinfile:
+    path: /etc/letsencrypt/renewal/{{ n8n_public_edge_fqdn }}.conf
+    regexp: '^renew_hook\s*='
+    line: renew_hook = /bin/systemctl reload nginx
+    insertafter: '^\[renewalparams\]'
+    create: false
+  when:
+    - n8n_public_edge_cert_final.stat.exists
+    - n8n_public_edge_renewal_conf.stat.exists | default(false)
+
 - name: Install the websocket upgrade map
   ansible.builtin.template:
     src: nginx-upgrade-map.conf.j2
@@ -243,6 +274,33 @@
   loop: "{{ (n8n_public_edge_cloudflare_ipv4 + n8n_public_edge_cloudflare_ipv6) | product(['80', '443']) | list }}"
   when: n8n_public_edge_restrict_to_cloudflare | bool
 
+- name: Read the current firewall rules
+  ansible.builtin.command:
+    argv: [ufw, status]
+  register: n8n_public_edge_ufw_status
+  changed_when: false
+  check_mode: false
+  when: n8n_public_edge_restrict_to_cloudflare | bool
+
+- name: Remove this role's unrestricted origin rules when restricting
+  # Switching restrict_to_cloudflare from false to true must close the
+  # earlier allow-from-anywhere rules; adding the Cloudflare allows alone
+  # leaves them open and lets direct clients bypass Cloudflare. Runs after
+  # the Cloudflare allows exist, and only deletes rules carrying this role's
+  # comment.
+  community.general.ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+    delete: true
+  loop: ['80', '443']
+  when:
+    - n8n_public_edge_restrict_to_cloudflare | bool
+    - >-
+      n8n_public_edge_ufw_status.stdout_lines | default([])
+      | select('match', '^' ~ item ~ '/tcp( \\(v6\\))?\\s+ALLOW( IN)?\\s+Anywhere( \\(v6\\))?\\s+#\\s*' ~ (n8n_public_edge_firewall_comment | regex_escape))
+      | list | length > 0
+
 - name: Open the origin to the internet
   community.general.ufw:
     rule: allow
@@ -299,6 +357,9 @@
       - "20"
       - --resolve
       - "{{ n8n_public_edge_fqdn }}:443:127.0.0.1"
+      # A staging chain is not trusted; the certificate itself is checked by
+      # the openssl task above, so skip only the trust check in staging.
+      - "{{ '--insecure' if n8n_public_edge_acme_staging | bool else '--fail' }}"
       - "https://{{ n8n_public_edge_fqdn }}/healthz"
   register: n8n_public_edge_health
   changed_when: false
