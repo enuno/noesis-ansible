@@ -3,6 +3,9 @@ auth:
   existingSecret: "{{ n8n_k8s_sandbox_auth_secret }}"
   secretKeys:
     apiKeys: api-keys
+    # Deliberately absent from the managed Secret: the chart reads both with
+    # secretKeyRef.optional, and leaving them out means no provisioner/scaler
+    # keys. Do not fill them with the API key; that grants those roles.
     provisionerKeys: provisioner-api-keys
     scalerKeys: scaler-api-keys
     runnerRegistrationToken: runner-registration-token

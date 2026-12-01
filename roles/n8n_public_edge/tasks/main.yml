@@ -359,6 +359,8 @@
       - "{{ n8n_public_edge_fqdn }}:443:127.0.0.1"
       # A staging chain is not trusted; the certificate itself is checked by
       # the openssl task above, so skip only the trust check in staging.
+      # The production branch repeats --fail only because an argv element
+      # cannot be omitted conditionally; curl accepts the repeat.
       - "{{ '--insecure' if n8n_public_edge_acme_staging | bool else '--fail' }}"
       - "https://{{ n8n_public_edge_fqdn }}/healthz"
   register: n8n_public_edge_health
