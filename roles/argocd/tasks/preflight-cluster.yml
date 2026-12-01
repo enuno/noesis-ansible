@@ -1,0 +1,145 @@
+---
+# Read-only cluster preflight. Every call names argocd_kubeconfig and
+# argocd_context explicitly; nothing here writes to the cluster.
+
+- name: Stat the kubeconfig named by argocd_kubeconfig
+  ansible.builtin.stat:
+    path: "{{ argocd_kubeconfig }}"
+  register: argocd_kubeconfig_stat
+
+- name: Fail clearly when the kubeconfig is missing or unreadable
+  ansible.builtin.assert:
+    that:
+      - argocd_kubeconfig_stat.stat.exists | default(false)
+      - argocd_kubeconfig_stat.stat.readable | default(false)
+    fail_msg: >-
+      {{ argocd_kubeconfig }} does not exist or is not readable by the user
+      running the play on {{ inventory_hostname }}. Point argocd_kubeconfig at
+      a kubeconfig this execution identity can read; do not widen permissions
+      on another user's file.
+    quiet: true
+
+- name: Read the kubeconfig to resolve declared context names
+  ansible.builtin.slurp:
+    src: "{{ argocd_kubeconfig }}"
+  register: argocd_kubeconfig_raw
+  no_log: true
+
+- name: Fail closed if the named context is absent from the kubeconfig
+  ansible.builtin.assert:
+    that:
+      - argocd_context in (((argocd_kubeconfig_raw.content | b64decode | from_yaml | default({}, true)).get('contexts') or []) | map(attribute='name') | list)
+    fail_msg: >-
+      Context '{{ argocd_context }}' is not declared in {{ argocd_kubeconfig }}.
+      Refusing to fall back to the current kubectl context.
+    quiet: true
+
+- name: Drop the kubeconfig content from memory
+  ansible.builtin.set_fact:
+    argocd_kubeconfig_raw: {}
+  no_log: true
+
+- name: Resolve the API server for the named context
+  kubernetes.core.k8s_cluster_info:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    invalidate_cache: false
+  register: argocd_cluster_info
+  changed_when: false
+
+- name: Require a supported Kubernetes version
+  ansible.builtin.assert:
+    that:
+      - (argocd_cluster_info.version.server.kubernetes.major | regex_replace('[^0-9]', '') | int) == 1
+      - (argocd_cluster_info.version.server.kubernetes.minor | regex_replace('[^0-9]', '') | int) >= (argocd_min_kube_minor | int)
+    fail_msg: >-
+      API server reports {{ argocd_cluster_info.version.server.kubernetes.gitVersion | default('unknown') }};
+      chart {{ argocd_chart_version }} requires >= 1.{{ argocd_min_kube_minor }}.
+    quiet: true
+
+- name: Read node versions to confirm the declared cluster flavor
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    api_version: v1
+    kind: Node
+  register: argocd_nodes
+
+- name: Compute the observed cluster flavor
+  ansible.builtin.set_fact:
+    argocd_observed_flavor: >-
+      {{ 'k3s' if (argocd_nodes.resources | map(attribute='status.nodeInfo.kubeletVersion')
+                   | select('search', '\+k3s') | list | length) > 0 else 'k8s' }}
+
+- name: Fail when the declared flavor does not match the cluster
+  ansible.builtin.assert:
+    that:
+      - argocd_nodes.resources | length > 0
+      - argocd_observed_flavor | trim == argocd_cluster_flavor
+    fail_msg: >-
+      argocd_cluster_flavor={{ argocd_cluster_flavor }} but the nodes report
+      {{ argocd_observed_flavor | trim }} (kubeletVersion
+      {{ argocd_nodes.resources | map(attribute='status.nodeInfo.kubeletVersion') | unique | join(', ') }}).
+      Check that argocd_context points at the intended cluster.
+    quiet: true
+
+- name: Read the Tailscale operator CRDs
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    api_version: apiextensions.k8s.io/v1
+    kind: CustomResourceDefinition
+    name: "{{ item }}"
+  loop: "{{ argocd_tailscale_operator_crds }}"
+  register: argocd_ts_crds
+
+- name: Read the Tailscale operator Deployment
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    api_version: apps/v1
+    kind: Deployment
+    namespace: "{{ argocd_tailscale_operator_namespace }}"
+    name: "{{ argocd_tailscale_operator_deployment }}"
+  register: argocd_ts_operator
+
+- name: Read the tailscale IngressClass
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    api_version: networking.k8s.io/v1
+    kind: IngressClass
+    name: "{{ argocd_tailscale_ingress_class }}"
+  register: argocd_ts_ingressclass
+
+- name: Summarise the Tailscale operator prerequisite
+  ansible.builtin.set_fact:
+    argocd_ts_missing_crds: >-
+      {{ argocd_ts_crds.results | rejectattr('resources') | map(attribute='item') | list }}
+    argocd_tailscale_operator_present: >-
+      {{ (argocd_ts_crds.results | rejectattr('resources') | list | length == 0)
+         and (argocd_ts_operator.resources | length == 1)
+         and ((argocd_ts_operator.resources[0].status.readyReplicas | default(0) | int) >= 1 if argocd_ts_operator.resources else false)
+         and (argocd_ts_ingressclass.resources | length == 1) }}
+
+- name: Fail clearly when the Tailscale operator is missing
+  ansible.builtin.assert:
+    that:
+      - argocd_tailscale_operator_present | bool
+    fail_msg: >-
+      The Tailscale Kubernetes Operator is not ready in this cluster.
+      Missing CRDs: {{ argocd_ts_missing_crds | join(', ') or 'none' }};
+      Deployment {{ argocd_tailscale_operator_namespace }}/{{ argocd_tailscale_operator_deployment }}:
+      {{ 'ready' if (argocd_ts_operator.resources
+                     and (argocd_ts_operator.resources[0].status.readyReplicas | default(0) | int) >= 1)
+         else 'absent or not ready' }};
+      IngressClass {{ argocd_tailscale_ingress_class }}:
+      {{ 'present' if argocd_ts_ingressclass.resources else 'absent' }}.
+      Install it first (roles/tailscale_k8s, or set
+      argocd_tailscale_operator_install=true to install the pinned official
+      chart {{ argocd_tailscale_operator_chart_version }} from Bitwarden-held
+      OAuth credentials).
+    quiet: true
+  when:
+    - argocd_tailscale_expose_enabled | bool
+    - not (argocd_tailscale_operator_install | bool)

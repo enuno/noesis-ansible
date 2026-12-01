@@ -1,0 +1,56 @@
+---
+# Safe defaults for the argo-cd chart ({{ argocd_chart_version }}). Rendered by
+# roles/argocd/tasks/validate-inputs.yml, then argocd_helm_values is merged on
+# top and the security-relevant keys are re-asserted. Contains NO secret values.
+# fullnameOverride makes every resource "<release>-<component>", which the
+# readiness checks and the Tailscale Ingress backend rely on.
+fullnameOverride: {{ argocd_release_name | to_json }}
+global:
+  domain: {{ argocd_tailscale_fqdn | to_json }}
+crds:
+  install: true
+  # Keep CRDs on `helm uninstall`; CRD removal is a separate opt-in because it
+  # deletes every Application, ApplicationSet and AppProject.
+  keep: true
+configs:
+  cm:
+    url: {{ argocd_url | to_json }}
+    exec.enabled: false
+    admin.enabled: true
+  params:
+    # Tailscale terminates TLS for the tailnet client. See
+    # argocd_server_backend_tls in defaults/main.yml.
+    server.insecure: {{ (not (argocd_server_backend_tls | bool)) | string | lower | to_json }}
+  secret:
+    # Ansible owns argocd-secret (tasks/secrets-deliver.yml) so the admin
+    # bcrypt hash never lands in Helm release values.
+    createSecret: false
+server:
+  service:
+    type: ClusterIP
+  ingress:
+    enabled: false
+  ingressGrpc:
+    enabled: false
+  route:
+    enabled: false
+  httproute:
+    enabled: false
+  grpcroute:
+    enabled: false
+  listenerset:
+    enabled: false
+dex:
+  enabled: {{ argocd_dex_enabled | bool | lower }}
+notifications:
+  enabled: {{ argocd_notifications_enabled | bool | lower }}
+  secret:
+    # Ansible writes argocd-notifications-secret from Bitwarden when items are
+    # configured; otherwise the chart creates an empty one.
+    create: {{ (argocd_notifications_secret_items | length == 0) | lower }}
+applicationSet:
+  enabled: {{ argocd_applicationset_enabled | bool | lower }}
+  ingress:
+    enabled: false
+  listenerset:
+    enabled: false

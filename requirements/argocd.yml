@@ -1,0 +1,8 @@
+---
+# Collection interface for playbooks/argocd-k8s.yml (roles/argocd).
+# kubernetes.core 6.6.0 is the current Galaxy release and the repo-wide floor
+# (requirements.yml); the upper bound keeps a future major (module removals)
+# from arriving silently.
+collections:
+  - name: kubernetes.core
+    version: ">=6.6.0,<7.0.0"

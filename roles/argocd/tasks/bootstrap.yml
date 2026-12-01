@@ -1,0 +1,12 @@
+---
+# OPTIONAL bootstrap app-of-apps (argocd_bootstrap_enabled). The Application
+# references a repository by URL only; private repositories authenticate
+# through the Bitwarden-backed Secrets from argocd_repositories, never through
+# credentials embedded here.
+
+- name: Apply the bootstrap app-of-apps Application
+  kubernetes.core.k8s:
+    kubeconfig: "{{ argocd_kubeconfig }}"
+    context: "{{ argocd_context }}"
+    state: present
+    template: bootstrap-application.yml.j2

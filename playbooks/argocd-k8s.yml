@@ -1,0 +1,46 @@
+---
+# argocd-k8s.yml — Argo CD on an existing Kubernetes (k8s or k3s) cluster,
+# tailnet-only through the Tailscale Kubernetes Operator, every secret from
+# Bitwarden Secrets Manager. kubernetes.core runs on the CONTROL NODE.
+#
+# The play is a no-op unless argocd_enabled=true. See
+# docs/argocd-k8s-runbook.md for prerequisites and the approval gates.
+#
+#   ansible-playbook -i inventory/argocd-k8s/hosts.ini playbooks/argocd-k8s.yml --syntax-check
+#   BWS_ACCESS_TOKEN=... ansible-playbook -i inventory/argocd-k8s/hosts.ini \
+#     playbooks/argocd-k8s.yml -e argocd_enabled=true --check --diff
+#   BWS_ACCESS_TOKEN=... ansible-playbook -i inventory/argocd-k8s/hosts.ini \
+#     playbooks/argocd-k8s.yml -e argocd_enabled=true
+#
+# Removal (refuses without argocd_remove_confirm=true; never touches Bitwarden):
+#   ansible-playbook -i inventory/argocd-k8s/hosts.ini playbooks/argocd-k8s.yml \
+#     --tags argocd_remove -e argocd_remove_confirm=true
+#
+# Tags: argocd, argocd_install, argocd_tailscale, argocd_secrets,
+#       argocd_validate, argocd_remove (the last is tagged `never`, so it only
+#       runs when selected explicitly).
+
+- name: Deploy Argo CD (tailnet-only, Bitwarden-backed)
+  hosts: argocd_k8s
+  become: false
+  gather_facts: false
+  # No play- or role-level tags here on purpose: tags on a play/role are
+  # inherited by every task and would defeat the per-phase tags that
+  # roles/argocd/tasks/main.yml sets.
+  roles:
+    - role: argocd
+
+- name: Remove Argo CD (explicit tag and confirmation required)
+  hosts: argocd_k8s
+  become: false
+  gather_facts: false
+  tags: [argocd_remove, never]
+
+  tasks:
+    - name: Run the argocd removal tasks
+      ansible.builtin.include_role:
+        name: argocd
+        tasks_from: remove.yml
+        apply:
+          tags: [argocd_remove, never]
+      tags: [argocd_remove, never]
