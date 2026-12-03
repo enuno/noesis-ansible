@@ -1,0 +1,61 @@
+---
+- name: Require the approved in-cluster sandbox isolation
+  ansible.builtin.assert:
+    that:
+      - n8n_k8s_sandbox_enabled | bool
+      - n8n_k8s_sandbox_namespace != n8n_k8s_namespace
+      - n8n_k8s_sandbox_release_name | length > 0
+      - n8n_k8s_sandbox_fullname | length > 0
+      - n8n_k8s_sandbox_isolation in ['sysbox', 'privileged']
+      - n8n_k8s_sandbox_capacity | int > 0
+      - n8n_k8s_sandbox_max_sandboxes | int > 0
+      - n8n_k8s_sandbox_max_sandboxes | int <= n8n_k8s_sandbox_capacity | int
+      - n8n_k8s_sandbox_memory_mb | int > 0
+      - n8n_k8s_sandbox_docker_data_size | length > 0
+      - n8n_k8s_sandbox_source_version is match('^[0-9a-f]{40}$')
+      - n8n_k8s_sandbox_chart_version is match('^[0-9]+\\.[0-9]+\\.[0-9]+$')
+      - n8n_k8s_sandbox_chart_digest is match('^sha256:[0-9a-f]{64}$')
+      - n8n_k8s_cert_manager_chart_digest is match('^sha256:[0-9a-f]{64}$')
+      - n8n_k8s_sandbox_api_image_index_digest is match('^sha256:[0-9a-f]{64}$')
+      - n8n_k8s_sandbox_runner_image_index_digest is match('^sha256:[0-9a-f]{64}$')
+      - n8n_k8s_sandbox_container_image_index_digest is match('^sha256:[0-9a-f]{64}$')
+      - n8n_k8s_sandbox_api_image_tag.endswith(n8n_k8s_sandbox_api_image_index_digest)
+      - n8n_k8s_sandbox_runner_image_tag.endswith(n8n_k8s_sandbox_runner_image_index_digest)
+      - n8n_k8s_sandbox_container_image_tag.endswith(n8n_k8s_sandbox_container_image_index_digest)
+      - >-
+        n8n_k8s_sandbox_isolation != 'privileged'
+        or (n8n_k8s_sandbox_acknowledge_privileged | bool)
+    fail_msg: >-
+      Sandbox settings are incomplete or unsafe. The runner must remain in a
+      namespace separate from n8n, privileged isolation requires an explicit
+      acknowledgement, the advertised maximum must not exceed runner capacity,
+      and all release/image pins must be explicit.
+  tags: [n8n, k8s, sandbox]
+
+- name: Resolve the digest-pinned Sandbox Service chart metadata
+  ansible.builtin.command:
+    argv:
+      - "{{ n8n_k8s_helm_binary_path }}"
+      - show
+      - chart
+      - "{{ n8n_k8s_sandbox_chart_ref }}@{{ n8n_k8s_sandbox_chart_digest }}"
+      - "--version={{ n8n_k8s_sandbox_chart_version }}"
+  register: n8n_k8s_sandbox_chart_metadata
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Require the pinned Sandbox Service chart digest to resolve
+  ansible.builtin.assert:
+    that:
+      - n8n_k8s_sandbox_chart_metadata.rc == 0
+      - "'version: ' ~ n8n_k8s_sandbox_chart_version in n8n_k8s_sandbox_chart_metadata.stdout"
+      - "'appVersion: ' ~ n8n_k8s_sandbox_chart_app_version in n8n_k8s_sandbox_chart_metadata.stdout"
+    fail_msg: >-
+      Sandbox Service chart digest {{ n8n_k8s_sandbox_chart_digest }} did not
+      resolve to version {{ n8n_k8s_sandbox_chart_version }} with appVersion
+      {{ n8n_k8s_sandbox_chart_app_version }}
+      (rc={{ n8n_k8s_sandbox_chart_metadata.rc }}).
+  tags: [n8n, k8s, sandbox]

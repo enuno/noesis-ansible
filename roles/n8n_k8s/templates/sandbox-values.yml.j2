@@ -1,0 +1,108 @@
+fullnameOverride: "{{ n8n_k8s_sandbox_fullname }}"
+auth:
+  existingSecret: "{{ n8n_k8s_sandbox_auth_secret }}"
+  secretKeys:
+    apiKeys: api-keys
+    # Deliberately absent from the managed Secret: the chart reads both with
+    # secretKeyRef.optional, and leaving them out means no provisioner/scaler
+    # keys. Do not fill them with the API key; that grants those roles.
+    provisionerKeys: provisioner-api-keys
+    scalerKeys: scaler-api-keys
+    runnerRegistrationToken: runner-registration-token
+    runnerApiKey: runner-api-key
+    runnerApiKeys: runner-api-keys
+dataPlane:
+  mode: in-cluster
+networkPolicy:
+  enabled: true
+  api:
+    httpIngressFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: "{{ n8n_k8s_namespace }}"
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/instance: "{{ n8n_k8s_release_name }}"
+tls:
+  mode: certManager
+  certManager:
+    issuerRef:
+      name: "{{ n8n_k8s_sandbox_ca_issuer }}"
+      kind: Issuer
+      group: cert-manager.io
+    duration: "{{ n8n_k8s_sandbox_cert_duration }}"
+    renewBefore: "{{ n8n_k8s_sandbox_cert_renew_before }}"
+    privateKey:
+      rotationPolicy: Always
+api:
+  replicaCount: 1
+  image:
+    repository: "{{ n8n_k8s_sandbox_api_image_repository }}"
+    tag: "{{ n8n_k8s_sandbox_api_image_tag }}"
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    httpPort: 8080
+    grpcPort: 9090
+  ingress:
+    enabled: false
+  config:
+    defaultMaxSandboxes: "{{ n8n_k8s_sandbox_max_sandboxes }}"
+  persistence:
+    enabled: true
+    size: "{{ n8n_k8s_sandbox_api_storage_size }}"
+    storageClass: "{{ n8n_k8s_storage_class }}"
+  resources:
+    requests:
+      cpu: "{{ n8n_k8s_sandbox_api_cpu_request }}"
+      memory: "{{ n8n_k8s_sandbox_api_memory_request }}"
+    limits:
+      cpu: "{{ n8n_k8s_sandbox_api_cpu_limit }}"
+      memory: "{{ n8n_k8s_sandbox_api_memory_limit }}"
+  nodeSelector:
+    kubernetes.io/hostname: "{{ n8n_k8s_sandbox_node_name }}"
+runner:
+  isolation: {{ n8n_k8s_sandbox_isolation | to_json }}
+  acknowledgePrivileged: {{ n8n_k8s_sandbox_acknowledge_privileged | bool | to_json }}
+  replicaCount: 1
+  image:
+    repository: "{{ n8n_k8s_sandbox_runner_image_repository }}"
+    tag: "{{ n8n_k8s_sandbox_runner_image_tag }}"
+    pullPolicy: IfNotPresent
+  sandboxImage:
+    repository: "{{ n8n_k8s_sandbox_container_image_repository }}"
+    tag: "{{ n8n_k8s_sandbox_container_image_tag }}"
+    pullPolicy: IfNotPresent
+  dockerDataRoot:
+    persistence:
+      enabled: false
+    emptyDir:
+      sizeLimit: "{{ n8n_k8s_sandbox_docker_data_size }}"
+{% if n8n_k8s_sandbox_isolation == 'privileged' %}
+  privileged:
+    runtime: {}
+    scheduling:
+      nodeSelector:
+        kubernetes.io/hostname: "{{ n8n_k8s_sandbox_node_name }}"
+{% else %}
+  sysbox:
+    runtime:
+      runtimeClassName: sysbox-runc
+      hostUsers: false
+    scheduling:
+      nodeSelector:
+        kubernetes.io/hostname: "{{ n8n_k8s_sandbox_node_name }}"
+{% endif %}
+  config:
+    capacityTotal: "{{ n8n_k8s_sandbox_capacity }}"
+    defaultMemoryMb: "{{ n8n_k8s_sandbox_memory_mb }}"
+    defaultCpuPercent: "{{ n8n_k8s_sandbox_cpu_percent }}"
+    defaultPidsMax: "{{ n8n_k8s_sandbox_pids_max }}"
+    defaultDiskQuotaMb: "0"
+  resources:
+    requests:
+      cpu: "{{ n8n_k8s_sandbox_runner_cpu_request }}"
+      memory: "{{ n8n_k8s_sandbox_runner_memory_request }}"
+    limits:
+      cpu: "{{ n8n_k8s_sandbox_runner_cpu_limit }}"
+      memory: "{{ n8n_k8s_sandbox_runner_memory_limit }}"

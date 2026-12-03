@@ -74,6 +74,71 @@ Bitwarden project: `72974d0e-81af-4678-bab7-b46000985859` (`noosphere`). The dep
 
 Values are never committed. The playbook requires both records to exist before Helm installation.
 
+## n8n Sandbox Service
+
+The deployment pins the `n8n-sandbox-service` OCI chart `0.12.0`
+(digest `sha256:0839f21544f16c0307cbd00e19f13ef75ebd702779bfd7c29cc48e063c4dcc14`;
+chart `appVersion` 1.15.0) and runs service images `1.16.0`
+(commit `61b2b2dc515daa892e651519cb8ce0ddd8730345`, tag `service/v1.16.0`).
+The API, runner, and sandbox images use their Docker Hub multi-arch index
+SHA-256 digests from that release. The cert-manager chart is pinned to `v1.21.3`
+and its OCI digest.
+
+The API and runner are installed in the separate `n8n-sandbox` namespace. The
+API is ClusterIP-only; NetworkPolicy admits HTTP only from the n8n Pod. The
+n8n Deployment receives `N8N_INSTANCE_AI_SANDBOX_ENABLED=true`, provider
+`n8n-sandbox`, the private service URL, and `N8N_SANDBOX_SERVICE_API_KEY` from
+`n8n-secrets`. Bitwarden records in project `72974d0e-81af-4678-bab7-b46000985859`:
+
+- `N8N_K3S_DEFAULT_SANDBOX_API_KEY`
+- `N8N_K3S_DEFAULT_SANDBOX_RUNNER_REGISTRATION_TOKEN`
+- `N8N_K3S_DEFAULT_SANDBOX_RUNNER_API_KEY`
+
+The role creates missing records using the Bitwarden SDK with random values;
+existing records are verified and never rotated implicitly. It also creates a
+private cert-manager CA and four automatically renewed mTLS certificates for
+the API and runner control planes. No TLS cert/key material is embedded in
+Helm values.
+
+This cluster runs Kubernetes `1.37.1+k3s1` on a single Ubuntu `26.04.1` node,
+with containerd `2.3.4-k3s1` and no Sysbox runtime. The upstream Sysbox
+quickstart only documents Kubernetes `1.32`–`1.35`, supported Ubuntu releases
+through `24.04`, and a dedicated node pool. The role default is therefore
+`n8n_k8s_sandbox_isolation: sysbox`; this site's inventory opts into the
+documented privileged runner (`acknowledgePrivileged: true`) confined to
+`n8n-sandbox`. Kubernetes user namespaces (`hostUsers: false`) were tried and
+rejected on this node: inner dockerd cannot mount `/sys/kernel/security` or
+create cgroup dirs, so the runner never listens on `:8080`. Privileged
+isolation therefore runs in the host user namespace. This does not make the
+runner equivalent to Sysbox or Firecracker:
+an escape from the privileged runner can still compromise the node. The n8n
+instance is publicly reachable, so keep the Sandbox Service API private and do
+not expose its Ingress or runner ports. The K3s configuration does not disable
+its NetworkPolicy controller (only Traefik and ServiceLB are disabled). The
+node's unprivileged user namespace support is enabled
+(`kernel.unprivileged_userns_clone=1`, `user.max_user_namespaces=57310`).
+
+Preflight resource evidence from the target node at apply time: 4 vCPU and
+about 16 GiB RAM. CPU requests were 1727m (43%) and memory requests 4663Mi
+(29%); about 7 GiB RAM was available and the root filesystem had about 54 GiB
+free. This release adds roughly 95m CPU / 480 MiB memory requests for the API,
+runner, and cert-manager controllers. The current n8n Deployment is
+single-replica `Recreate`; the rollout briefly interrupts n8n while the pod
+is replaced.
+
+The runner is bounded to two concurrent sandboxes, 512 MiB and 100% of one CPU
+per sandbox, 256 PIDs, and an 8 GiB Docker-data `emptyDir`. Per-sandbox XFS disk
+quotas remain disabled because upstream documents that they do not work with
+Kubernetes user namespaces. The application must still be tested under actual
+resource load; the node had only about 174m CPU request headroom before this
+addition.
+
+n8n's current setup guide recommends Daytona for production and describes
+self-hosting the Sandbox Service as an advanced local-development/testing
+option. This installation follows the operator-approved in-cluster privileged
+alternative. n8n Assistant still requires a model-provider API key, which is
+configured separately in n8n.
+
 ## Deploy
 
 ```bash
@@ -140,6 +205,270 @@ helm upgrade n8n "oci://ghcr.io/n8n-io/n8n-helm-chart/n8n@<chart_digest>" \
 The role asserts after the rollout that the running pods report the pinned
 image digests, so a stale or drifted image fails the run rather than passing
 silently.
+
+## self-hosted-ai-starter-kit
+
+Upstream: https://github.com/n8n-io/self-hosted-ai-starter-kit
+Vendored from revision `662bd8892476b41d9084417a569cc84013354674`.
+
+Upstream ships the kit as a docker-compose stack (n8n + PostgreSQL + Qdrant +
+Ollama + a demo-data import). This deployment renders the equivalent workloads
+as **`extraObjects` inside the existing n8n Helm release**, rather than as a
+second chart or a parallel Compose stack. One release means one revision
+history, one `helm rollback`, and one `helm get manifest` that shows the whole
+kit.
+
+| Upstream compose service | Kubernetes object | Default |
+|---|---|---|
+| `ollama-cpu` / `ollama-gpu*` | Deployment + Service `ollama`, PVC `n8n-starter-kit-ollama` | on, `cpu` profile |
+| `qdrant` | Deployment + Service `qdrant`, PVC `n8n-starter-kit-qdrant` | on |
+| `postgres` | Deployment + Service `postgres`, PVC `n8n-starter-kit-postgres` | **off** |
+| `n8n-import` | Job `n8n-starter-kit-import` (Helm `post-install,post-upgrade` hook) | on |
+| `./shared` bind mount | PVC `n8n-starter-kit-shared` mounted at `/data/shared` | on |
+
+Image pins (multi-arch index digests, asserted against the running pods after
+rollout):
+
+| Pin | Value |
+|---|---|
+| `n8n_k8s_starter_kit_ollama_image` | `ollama/ollama:0.40.16` |
+| `n8n_k8s_starter_kit_ollama_image_digest` | `sha256:910d0d81...` |
+| `n8n_k8s_starter_kit_qdrant_image` | `qdrant/qdrant:v1.20.0` |
+| `n8n_k8s_starter_kit_qdrant_image_digest` | `sha256:9bfc89f9...` |
+| `n8n_k8s_starter_kit_postgres_image` | `postgres:16-alpine` |
+| `n8n_k8s_starter_kit_postgres_image_digest` | `sha256:f377d590...` |
+
+`n8n_k8s_starter_kit_enabled` defaults to **false** in the role and is turned
+on in `inventory/n8n-k8s/group_vars/all.yml`. With it off, the role renders
+values byte-identical to the pre-kit release; the offline suite asserts that
+regression directly.
+
+### Why the demo credentials were re-authored, not copied
+
+Upstream's two credential files carry `data` already encrypted with the starter
+kit's demo `N8N_ENCRYPTION_KEY` (`super-secret-key`). This deployment's key
+comes from Bitwarden, so importing upstream's ciphertext verbatim creates two
+credentials that appear in the editor and fail every request.
+
+The vendored files under `roles/n8n_k8s/files/starter-kit/credentials/` instead
+carry `data` as a **plaintext object**. `n8n import:credentials` encrypts an
+object-valued `data` with the running instance's own key, so the imported
+credentials are valid here. Upstream ids and names are preserved so the demo
+workflow resolves them without edits. The offline suite asserts `data` is an
+object — a string would mean the ciphertext bug is back.
+
+### Ollama model
+
+`ollama pull` cannot run as a separate init container against a server in
+another container, so the Deployment starts `ollama serve` in the background,
+waits for it to answer, then pulls `n8n_k8s_starter_kit_ollama_model`
+(`llama3.2`, which the demo workflow references as `llama3.2:latest`). The pull
+is best-effort: a registry failure logs a warning and leaves a working server
+rather than crash-looping. Readiness is `GET /api/tags`, so the pod becomes
+ready as soon as the server is up — the model download does not block the Helm
+upgrade.
+
+The model lands on the PVC, so a pod restart re-runs the pull as a no-op. This
+node has no GPU and no device plugin, so `cpu` is the only profile proven here;
+`gpu-nvidia` / `gpu-amd` add `nvidia.com/gpu` / `amd.com/gpu` requests, which
+will leave the pod `Pending` on a node without the matching plugin.
+
+### Pod Security Standards
+
+The `n8n` namespace enforces `restricted`. Every kit workload therefore runs
+`runAsNonRoot` 1000:1000 with `fsGroup: 1000`, `seccompProfile:
+RuntimeDefault`, `allowPrivilegeEscalation: false`, and all capabilities
+dropped. Two consequences worth knowing:
+
+- Ollama's image defaults models to `$HOME/.ollama` where `$HOME` is `/root`,
+  which uid 1000 cannot write; `HOME` and `OLLAMA_MODELS` are repointed at the
+  mounted claim.
+- Qdrant's default snapshot path is not writable either, so snapshots go to an
+  `emptyDir` and storage to the claim.
+
+A workload missing any of these is rejected at admission, so the deploy fails
+loudly rather than degrading. The offline suite asserts it before shipping.
+
+### PostgreSQL is deliberately not adopted
+
+n8n here runs on SQLite on PVC `n8n`. Standing up the kit's PostgreSQL and
+repointing n8n at it is **not** a values change — it is a data migration, and
+flipping the flag back does not undo it. The role refuses the combination:
+`n8n_k8s_starter_kit_postgres_adopt` must stay `false`, and the preflight fails
+with that explanation if it is set.
+
+To do it as its own change: take and verify the SQLite backup above, enable
+`n8n_k8s_starter_kit_postgres_enabled`, escrow
+`N8N_K3S_DEFAULT_POSTGRES_PASSWORD` in the Bitwarden project, migrate the data
+deliberately, and only then repoint `database.*`. The rollback path is
+**restore-from-backup**, not a Helm rollback.
+
+### Starter kit verification
+
+```bash
+kubectl -n n8n get deploy,svc,pvc -l app.kubernetes.io/part-of=n8n-starter-kit
+kubectl -n n8n get pod -l app.kubernetes.io/part-of=n8n-starter-kit \
+  -o jsonpath='{range .items[*].status.containerStatuses[*]}{.name}{"  "}{.imageID}{"\n"}{end}'
+
+# the import hook's own record
+kubectl -n n8n logs job/n8n-starter-kit-import
+
+# demo workflow and credentials are actually in the instance
+POD=$(kubectl -n n8n get pod -l app.kubernetes.io/instance=n8n -o name | head -1)
+kubectl -n n8n exec "$POD" -c n8n-main -- n8n list:workflow
+
+# the services the demo credentials point at, from inside the n8n pod
+kubectl -n n8n exec "$POD" -c n8n-main -- sh -c \
+  'wget -qO- http://ollama:11434/api/tags; echo; wget -qO- http://qdrant:6333/readyz'
+```
+
+Expected: Deployments `ollama` and `qdrant` `1/1`; pod image IDs reporting the
+pinned digests above; `n8n list:workflow` containing `srOnR8PAY3u4RSwb` ("Demo
+workflow"); `/api/tags` listing `llama3.2:latest` once the pull finishes; and
+`/readyz` reporting Qdrant ready.
+
+The role asserts the first three after every run, so a kit workload that did
+not come up fails the play instead of passing silently.
+
+## Public access: n8n.hashgrid.net
+
+Public path: **client -> Cloudflare (proxied) -> nginx on 31.97.209.57:443 ->
+n8n Service ClusterIP:5678**. The tailnet Ingress stays up and unchanged; this
+is an additional front door, not a replacement.
+
+Owned by `roles/n8n_public_edge`, run from `playbooks/n8n-k8s.yml` after
+`n8n_k8s` and gated on `n8n_public_edge_enabled` (false by role default).
+
+This is an explicit waiver of the rule in `docs/praxis-k3s/k3s.md` that nothing
+on this host may expose public HTTP(S) listeners. The waiver is recorded there
+with its conditions; keep the two documents in agreement.
+
+### Why host nginx rather than an in-cluster ingress
+
+servicelb is disabled and services are ClusterIP-only by policy, so there is no
+LoadBalancer path to 80/443. The node routes to a ClusterIP directly, so a host
+reverse proxy publishes n8n without adding any cluster-level exposure — and
+k3s keeps `--disable traefik --disable servicelb`. 80 and 443 were confirmed
+unbound before this was built.
+
+### Canonical hostname (and the bug this fixed)
+
+n8n derives webhook URLs, OAuth redirect URLs and editor links from ONE
+hostname. `n8n_k8s_canonical_hostname` is that value and must be fully
+qualified; the role asserts it.
+
+Before this change the pod ran `N8N_EDITOR_BASE_URL=https://n8n` and
+`N8N_WEBHOOK_URL=https://n8n` — the chart derives both from the first ingress
+host, which is the SHORT name the Tailscale operator requires. Every webhook
+URL n8n handed out was therefore unresolvable off this host. The Secret *did*
+carry correct full URLs, but the chart never reads those keys from the Secret,
+so they were silently dead; they have been removed to stop them looking like a
+working setting. The fix is the chart's explicit `webhook.url` / `editor.url`,
+which take precedence over the ingress-derived value.
+
+| Variable | Value here | Effect |
+|---|---|---|
+| `n8n_k8s_canonical_hostname` | `n8n.hashgrid.net` | `N8N_HOST`, `webhook.url`, `editor.url` |
+| `n8n_k8s_proxy_hops` | `2` | `N8N_PROXY_HOPS` — Cloudflare edge, then nginx |
+| `n8n_public_edge_fqdn` | `n8n.hashgrid.net` | nginx `server_name`, ACME `--cert-name` |
+
+### TLS: Let's Encrypt over the Cloudflare DNS-01 challenge
+
+DNS-01, not HTTP-01: the name is Cloudflare-proxied, so an HTTP-01 challenge
+would be answered by Cloudflare rather than this origin. DNS-01 also needs no
+inbound port, which is why the certificate is obtained *before* nginx is
+pointed at it — nginx cannot start a TLS server block whose certificate files
+do not exist, so the reverse order would take the whole web server down.
+
+The token must be a Cloudflare API token with **Zone.DNS:Edit on hashgrid.net**,
+escrowed as `N8N_K3S_DEFAULT_CLOUDFLARE_DNS_TOKEN`.
+
+The pre-existing `CLOUDFLARE_API_KEY` record is **not usable**: it carries
+Zone:Read (a zone read succeeds) but Cloudflare refuses it on DNS records with
+`(10000) Authentication error`. The role rejects that key by name in preflight
+so the failure arrives with an explanation instead of as an opaque ACME error.
+
+Renewal is `certbot.timer` with a `--deploy-hook` that reloads nginx, recorded
+in the renewal config so an unattended renewal also reloads. Without the hook
+nginx keeps serving the chain it loaded at start until something restarts it.
+
+Rehearse with `-e n8n_public_edge_acme_staging=true` if iterating: production
+has a duplicate-certificate rate limit, and a loop of failed real issuances is
+the usual way to hit it. A staging chain is not trusted by Cloudflare and
+presents as **526 Invalid SSL Certificate**; the role asserts the live cert is
+not a staging one unless staging is explicitly on.
+
+### Origin firewall
+
+ufw admits 80/443 **only from Cloudflare's published ranges**. This is not
+decoration: n8n answers 200 to any Host header, so an open origin would let
+anyone reach the application by IP with the right Host and bypass Cloudflare
+entirely. nginx's catch-all `default_server` returning 444 is the second layer
+of the same boundary.
+
+The ranges are vendored into `roles/n8n_public_edge/defaults/main.yml` (etag
+recorded) so the firewall is reproducible from the repo and every change to who
+can reach the origin is a reviewable diff. Refresh them with:
+
+```bash
+python3 files/scripts/refresh_cloudflare_ips.py          # show whether it differs
+python3 files/scripts/refresh_cloudflare_ips.py --write  # apply, then commit
+```
+
+If the set size changes, update `EXPECTED_V4_COUNT` / `EXPECTED_V6_COUNT` in
+`tests/n8n_public_edge/test_offline.py` in the same commit — those constants
+are deliberately an independent reference, so that the suite can detect a range
+silently disappearing from the vendored list.
+
+### Deploy
+
+```bash
+cd ~/projects/noesis-ansible
+ansible-playbook -i inventory/n8n-k8s/hosts.ini playbooks/n8n-k8s.yml --check
+ansible-playbook -i inventory/n8n-k8s/hosts.ini playbooks/n8n-k8s.yml
+# edge only:
+ansible-playbook -i inventory/n8n-k8s/hosts.ini playbooks/n8n-k8s.yml --tags edge
+```
+
+### Verification
+
+The role asserts the first three of these on every run, so a broken edge fails
+the play rather than serving an error page.
+
+```bash
+# the certificate, and that it is not a staging chain
+sudo openssl x509 -in /etc/letsencrypt/live/n8n.hashgrid.net/fullchain.pem \
+  -noout -subject -enddate -issuer -ext subjectAltName
+sudo certbot certificates
+
+# the ORIGIN, pinned to loopback - this tests THIS nginx, not Cloudflare's view
+curl --resolve n8n.hashgrid.net:443:127.0.0.1 https://n8n.hashgrid.net/healthz
+
+# the catch-all must DROP an unexpected name (curl exit 52/56, not a page)
+curl -sk --resolve anything.invalid:443:127.0.0.1 https://anything.invalid/ ; echo "exit=$?"
+
+# end to end, through Cloudflare
+curl -sI https://n8n.hashgrid.net/ | head -5
+
+# the firewall admits Cloudflare only
+sudo ufw status | grep -c '80,\|443'
+```
+
+Expected: certificate issued by Let's Encrypt (not `(STAGING)`/`Fake`) covering
+`n8n.hashgrid.net`; origin `/healthz` returning `{"status":"ok"}`; the
+unexpected-host probe failing to get a reply; and through Cloudflare a 200 with
+`server: cloudflare`.
+
+### Known failure modes
+
+| Symptom | Cause |
+|---|---|
+| Cloudflare 521 | nginx down, or ufw is not admitting the Cloudflare range that fronted the request |
+| Cloudflare 526 | origin certificate is staging/expired/self-signed, or SSL mode is Full (strict) against a name the cert does not cover |
+| Editor loads but shows "connection lost" | websocket upgrade not reaching n8n — check the `$connection_upgrade` map snippet is present in `/etc/nginx/conf.d/` |
+| Webhook URLs show the wrong host | `n8n_k8s_canonical_hostname`; re-check it is the FQDN and that the pod rolled |
+| `(10000) Authentication error` during issuance | the Cloudflare token lacks Zone.DNS:Edit |
+| nginx fails to start after a cert change | certificate path missing; the role's cert gate exists to catch this before the site is written |
 
 ## Verification
 

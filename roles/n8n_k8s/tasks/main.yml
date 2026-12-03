@@ -6,6 +6,13 @@
       - n8n_k8s_context | length > 0
       - n8n_k8s_bitwarden_project_id == '72974d0e-81af-4678-bab7-b46000985859'
       - n8n_k8s_hostname is match('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
+      # The canonical hostname must be fully qualified. A short name here is
+      # the defect this guard exists for: the chart would render
+      # `https://n8n` into N8N_WEBHOOK_URL and every webhook URL n8n hands
+      # out would be unresolvable off this host.
+      - n8n_k8s_canonical_hostname is match('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+$')
+      - "'.' in n8n_k8s_canonical_hostname"
+      - n8n_k8s_proxy_hops | int >= 0
       - n8n_k8s_tailscale_ingress_class == 'tailscale'
       - n8n_k8s_chart_version is match('^[0-9]+\\.[0-9]+\\.[0-9]+$')
       - n8n_k8s_chart_digest is match('^sha256:[0-9a-f]{64}$')
@@ -21,6 +28,58 @@
       # an image it was never built against, so refuse that here.
       - n8n_k8s_app_version.split('.')[0:2] == n8n_k8s_chart_app_version.split('.')[0:2]
     fail_msg: Target, Bitwarden project, hostname, tailnet ingress settings, or version pins are invalid.
+
+- name: Validate starter kit inputs
+  ansible.builtin.assert:
+    that:
+      - n8n_k8s_starter_kit_ollama_profile in ['cpu', 'gpu-nvidia', 'gpu-amd']
+      - n8n_k8s_starter_kit_ollama_image_digest is match('^sha256:[0-9a-f]{64}$')
+      - n8n_k8s_starter_kit_qdrant_image_digest is match('^sha256:[0-9a-f]{64}$')
+      - n8n_k8s_starter_kit_postgres_image_digest is match('^sha256:[0-9a-f]{64}$')
+      - "'latest' not in n8n_k8s_starter_kit_ollama_image"
+      - "'latest' not in n8n_k8s_starter_kit_qdrant_image"
+      # The vendored demo credentials hardcode http://ollama:11434 and
+      # http://qdrant:6333, so renaming the Services silently breaks them.
+      - n8n_k8s_starter_kit_ollama_service == 'ollama'
+      - n8n_k8s_starter_kit_qdrant_service == 'qdrant'
+      # Moving n8n onto postgres is a data migration, not a flag flip. Refuse
+      # the combination that would repoint the app at an empty database.
+      - not (n8n_k8s_starter_kit_postgres_adopt | bool)
+    fail_msg: >-
+      Starter kit inputs are invalid. The Ollama profile must be one of
+      cpu/gpu-nvidia/gpu-amd, every image must be digest-pinned and not
+      'latest', the Ollama and Qdrant Service names must stay as the vendored
+      demo credentials expect, and n8n_k8s_starter_kit_postgres_adopt must stay
+      false (repointing n8n from sqlite to postgres needs its own change with a
+      restore-from-backup rollback path, not this role).
+  when: n8n_k8s_starter_kit_enabled | bool
+
+- name: Verify the vendored starter kit demo data is present
+  ansible.builtin.stat:
+    path: "{{ role_path }}/files/starter-kit/{{ item }}"
+  loop:
+    - workflows/srOnR8PAY3u4RSwb.json
+    - credentials/xHuYe0MDGOs9IpBW.json
+    - credentials/sFfERYppMeBnFNeA.json
+  register: n8n_k8s_starter_kit_assets
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  check_mode: false
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - n8n_k8s_starter_kit_demo_data_enabled | bool
+
+- name: Require the vendored starter kit demo data
+  ansible.builtin.assert:
+    that: n8n_k8s_starter_kit_assets.results | map(attribute='stat.exists') | select | list | length == 3
+    fail_msg: >-
+      Vendored starter kit demo data is missing from
+      {{ role_path }}/files/starter-kit. The deployment must not depend on a
+      developer's ~/tools checkout, so the assets are expected in the role.
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - n8n_k8s_starter_kit_demo_data_enabled | bool
 
 - name: Verify target kubeconfig exists
   ansible.builtin.stat:
@@ -152,6 +211,59 @@
   check_mode: false
   no_log: true
 
+- name: Read the starter kit PostgreSQL password id from Bitwarden project
+  ansible.builtin.shell: >-
+    set -o pipefail;
+    {{ n8n_k8s_bws_path }} secret list {{ n8n_k8s_bitwarden_project_id }} -o table |
+    awk '$2 == "{{ n8n_k8s_starter_kit_postgres_bw_key }}" && !found {print $1; found=1}'
+  args:
+    executable: /bin/bash
+  # Same drain-the-table reason as the encryption probe above.
+  environment:
+    BWS_ACCESS_TOKEN: "{{ n8n_k8s_bws_access_token | default(lookup('env', 'BWS_ACCESS_TOKEN'), true) }}"
+  register: n8n_k8s_postgres_id
+  changed_when: false
+  check_mode: false
+  no_log: true
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - n8n_k8s_starter_kit_postgres_enabled | bool
+
+- name: Require the starter kit PostgreSQL password to be escrowed
+  # The postgres Deployment reads POSTGRES_PASSWORD from the runtime Secret;
+  # without the record the pod sits in CreateContainerConfigError and the
+  # starter kit wait times out instead of naming the cause.
+  ansible.builtin.assert:
+    that: n8n_k8s_postgres_id.stdout | default('') | trim | length > 0
+    fail_msg: >-
+      n8n_k8s_starter_kit_postgres_enabled is on but Bitwarden record
+      {{ n8n_k8s_starter_kit_postgres_bw_key }} is missing from the approved
+      project. Escrow it before enabling the starter kit PostgreSQL.
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - n8n_k8s_starter_kit_postgres_enabled | bool
+
+- name: Fetch the starter kit PostgreSQL password from Bitwarden
+  ansible.builtin.command:
+    argv: ["{{ n8n_k8s_bws_path }}", secret, get, "{{ n8n_k8s_postgres_id.stdout | trim }}", -o, json]
+  environment:
+    BWS_ACCESS_TOKEN: "{{ n8n_k8s_bws_access_token | default(lookup('env', 'BWS_ACCESS_TOKEN'), true) }}"
+  register: n8n_k8s_postgres_record
+  changed_when: false
+  check_mode: false
+  no_log: true
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - n8n_k8s_starter_kit_postgres_enabled | bool
+
+- name: Load n8n Sandbox Service credentials from Bitwarden
+  ansible.builtin.include_tasks:
+    file: sandbox-secrets.yml
+    apply:
+      tags: [n8n, k8s, sandbox]
+  when: n8n_k8s_sandbox_enabled | bool
+  tags: [n8n, k8s, sandbox]
+
 - name: Build runtime Secret definition from escrowed values
   ansible.builtin.set_fact:
     n8n_k8s_secret_definition:
@@ -166,12 +278,38 @@
       stringData:
         N8N_ENCRYPTION_KEY: "{{ (n8n_k8s_encryption_record.stdout | from_json).value }}"
         N8N_RUNNERS_AUTH_TOKEN: "{{ (n8n_k8s_runner_record.stdout | from_json).value }}"
-        N8N_HOST: "{{ n8n_k8s_hostname }}.{{ n8n_k8s_tailnet_domain }}"
+        # The chart reads exactly these three host keys from the existing
+        # Secret. N8N_EDITOR_BASE_URL / N8N_WEBHOOK_URL were previously set
+        # here too and were silently DEAD: the chart renders those two from
+        # its own values, never from the Secret, so the pod ran
+        # `https://n8n`. They are now set through the chart's webhook.url and
+        # editor.url instead - do not re-add them here.
+        N8N_HOST: "{{ n8n_k8s_canonical_hostname }}"
         N8N_PORT: "5678"
         N8N_PROTOCOL: https
-        N8N_EDITOR_BASE_URL: "https://{{ n8n_k8s_hostname }}.{{ n8n_k8s_tailnet_domain }}"
-        N8N_WEBHOOK_URL: "https://{{ n8n_k8s_hostname }}.{{ n8n_k8s_tailnet_domain }}/"
   no_log: true
+
+- name: Add the Sandbox Service API key to the n8n runtime Secret
+  ansible.builtin.set_fact:
+    n8n_k8s_secret_definition: >-
+      {{ n8n_k8s_secret_definition | combine(
+        {'stringData': n8n_k8s_secret_definition.stringData | combine(
+          {'N8N_SANDBOX_SERVICE_API_KEY': n8n_k8s_sandbox_api_key})},
+        recursive=True) }}
+  no_log: true
+  when: n8n_k8s_sandbox_enabled | bool
+
+- name: Add the starter kit PostgreSQL password to the n8n runtime Secret
+  ansible.builtin.set_fact:
+    n8n_k8s_secret_definition: >-
+      {{ n8n_k8s_secret_definition | combine(
+        {'stringData': n8n_k8s_secret_definition.stringData | combine(
+          {'POSTGRES_PASSWORD': (n8n_k8s_postgres_record.stdout | from_json).value})},
+        recursive=True) }}
+  no_log: true
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - n8n_k8s_starter_kit_postgres_enabled | bool
 
 - name: Create n8n namespace
   kubernetes.core.k8s:
@@ -194,6 +332,39 @@
     apply: true
     definition: "{{ n8n_k8s_secret_definition }}"
   no_log: true
+
+- name: Install and configure the n8n Sandbox Service
+  ansible.builtin.include_tasks:
+    file: sandbox-install.yml
+    apply:
+      tags: [n8n, k8s, sandbox]
+  when: n8n_k8s_sandbox_enabled | bool
+  tags: [n8n, k8s, sandbox]
+
+- name: Deliver starter kit demo data to Kubernetes
+  kubernetes.core.k8s:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    state: present
+    apply: true
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: "{{ n8n_k8s_starter_kit_demo_data_configmap }}"
+        namespace: "{{ n8n_k8s_namespace }}"
+        labels:
+          app.kubernetes.io/managed-by: ansible-n8n-k8s
+          app.kubernetes.io/part-of: n8n-starter-kit
+      data:
+        # Flat keys, remapped to workflows/ and credentials/ paths by the
+        # import Job's projected volume. A ConfigMap key cannot contain '/'.
+        workflow-srOnR8PAY3u4RSwb.json: "{{ lookup('file', role_path ~ '/files/starter-kit/workflows/srOnR8PAY3u4RSwb.json') }}"
+        credential-xHuYe0MDGOs9IpBW.json: "{{ lookup('file', role_path ~ '/files/starter-kit/credentials/xHuYe0MDGOs9IpBW.json') }}"
+        credential-sFfERYppMeBnFNeA.json: "{{ lookup('file', role_path ~ '/files/starter-kit/credentials/sFfERYppMeBnFNeA.json') }}"
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - n8n_k8s_starter_kit_demo_data_enabled | bool
 
 - name: Render official n8n Helm values
   ansible.builtin.template:
@@ -282,6 +453,139 @@
       {{ n8n_k8s_runner_image_digest }} for the task runner).
       The release must run exactly the images this role pinned.
   when: not ansible_check_mode
+
+- name: Verify n8n can reach the Sandbox Service and execute a temporary sandbox
+  kubernetes.core.k8s_exec:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    namespace: "{{ n8n_k8s_namespace }}"
+    pod: "{{ n8n_k8s_pods.resources[0].metadata.name }}"
+    container: "{{ n8n_k8s_release_name }}-main"
+    command: >-
+      node -e '(async()=>{
+      const b=process.env.N8N_SANDBOX_SERVICE_URL,k=process.env.N8N_SANDBOX_SERVICE_API_KEY,h={"X-Api-Key":k,"Content-Type":"application/json"};
+      let id;
+      try{
+      const get=async p=>fetch(b+p,{headers:h});
+      let r=await get("/healthz");if(!r.ok)throw Error("health");
+      r=await get("/admin/runners");if(!r.ok)throw Error("runners");
+      if(!(await r.json()).runners.some(x=>x.healthy&&x.capacity_total>0))throw Error("runner");
+      r=await fetch(b+"/sandboxes",{method:"POST",headers:h,body:JSON.stringify({ephemeral:true,egress:"none"})});
+      if(!r.ok)throw Error("create");id=(await r.json()).id;if(!id)throw Error("create id");
+      r=await fetch(b+`/sandboxes/${id}/executions`,{method:"POST",headers:h,body:JSON.stringify({command:"printf n8n-sandbox-smoke-ok",timeout_ms:120000})});
+      if(!r.ok)throw Error("exec");
+      const events=(await r.text()).trim().split(/\r?\n/).filter(Boolean).map(x=>JSON.parse(x));
+      const e=events.find(x=>x.type==="exit"),out=events.filter(x=>x.type==="stdout").map(x=>x.data).join("").trim();
+      if(!e||!e.success||out!=="n8n-sandbox-smoke-ok")throw Error("execution");
+      console.log("sandbox-smoke-ok");
+      }finally{if(id)await fetch(b+`/sandboxes/${id}`,{method:"DELETE",headers:h}).catch(()=>{})}
+      })().catch(e=>{console.error("sandbox smoke failed: "+e.message);process.exitCode=1})'
+  register: n8n_k8s_sandbox_smoke
+  retries: 5
+  delay: 15
+  until: n8n_k8s_sandbox_smoke.rc | default(1) == 0
+  changed_when: false
+  when:
+    - n8n_k8s_sandbox_enabled | bool
+    - not ansible_check_mode
+
+- name: Wait for the starter kit workloads
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    api_version: apps/v1
+    kind: Deployment
+    namespace: "{{ n8n_k8s_namespace }}"
+    name: "{{ item }}"
+  loop: "{{ n8n_k8s_starter_kit_expected_deployments }}"
+  register: n8n_k8s_starter_kit_deployments
+  retries: 60
+  delay: 10
+  until:
+    - n8n_k8s_starter_kit_deployments.resources | default([]) | length == 1
+    - n8n_k8s_starter_kit_deployments.resources[0].status.availableReplicas | default(0) | int >= 1
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - not ansible_check_mode
+
+- name: Read the running starter kit pod image digests
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    api_version: v1
+    kind: Pod
+    namespace: "{{ n8n_k8s_namespace }}"
+    label_selectors:
+      - app.kubernetes.io/part-of=n8n-starter-kit
+    field_selectors:
+      - status.phase=Running
+  register: n8n_k8s_starter_kit_pods
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - not ansible_check_mode
+
+- name: Require the starter kit pods to run the pinned image digests
+  ansible.builtin.assert:
+    that:
+      - >-
+        n8n_k8s_starter_kit_pods.resources
+        | map(attribute='status.containerStatuses') | flatten
+        | map(attribute='imageID')
+        | select('search', item)
+        | list | length >= 1
+    fail_msg: >-
+      No running starter kit pod reports image digest {{ item }}. The release
+      must run exactly the images this role pinned.
+  loop: "{{ n8n_k8s_starter_kit_expected_digests }}"
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - not ansible_check_mode
+
+- name: Read the imported starter kit workflow ids
+  kubernetes.core.k8s_exec:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    namespace: "{{ n8n_k8s_namespace }}"
+    pod: "{{ n8n_k8s_pods.resources[0].metadata.name }}"
+    container: "{{ n8n_k8s_release_name }}-main"
+    command: n8n list:workflow --onlyId
+  register: n8n_k8s_starter_kit_workflow_ids
+  changed_when: false
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - n8n_k8s_starter_kit_demo_data_enabled | bool
+    - not ansible_check_mode
+
+- name: Require the starter kit import to have landed or deliberately skipped
+  # The import hook skips on purpose when the instance already holds
+  # workflows (upgrades, or an operator who deleted the demo but kept their
+  # own). So "no demo workflow" is only a failure when the instance has NO
+  # workflows at all: then the hook ran against an empty instance and its own
+  # post-import check should have imported the demo.
+  ansible.builtin.assert:
+    that: >-
+      n8n_k8s_starter_kit_workflow_ids.stdout_lines
+      | select('match', '^[A-Za-z0-9]{16}$') | list | length > 0
+    fail_msg: >-
+      The instance has no workflows after the starter kit import hook ran, so
+      the demo workflow (srOnR8PAY3u4RSwb) did not land. Read the
+      n8n-starter-kit-import Job's logs before re-running.
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - n8n_k8s_starter_kit_demo_data_enabled | bool
+    - not ansible_check_mode
+
+- name: Report a deliberately skipped demo import
+  ansible.builtin.debug:
+    msg: >-
+      The starter kit demo workflow (srOnR8PAY3u4RSwb) is not in the instance
+      because the import hook skips instances that already have workflows.
+      Import it by hand if it is wanted.
+  when:
+    - n8n_k8s_starter_kit_enabled | bool
+    - n8n_k8s_starter_kit_demo_data_enabled | bool
+    - not ansible_check_mode
+    - "'srOnR8PAY3u4RSwb' not in n8n_k8s_starter_kit_workflow_ids.stdout"
 
 - name: Apply Tailscale Connector only when explicitly requested
   kubernetes.core.k8s:

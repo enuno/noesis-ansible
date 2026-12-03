@@ -32,6 +32,16 @@ ingress:
   tls:
     - hosts:
         - "{{ n8n_k8s_hostname }}"
+# Canonical external URLs. Set EXPLICITLY rather than left to the chart, which
+# would derive them from the first ingress host - the short tailnet name the
+# Tailscale operator requires - and render the unresolvable `https://n8n`.
+# webhook.url wins over the ingress-derived value, and editor.url holds
+# precedence in the chart's own editorBaseUrl helper.
+webhook:
+  enabled: true
+  url: "https://{{ n8n_k8s_canonical_hostname }}"
+editor:
+  url: "https://{{ n8n_k8s_canonical_hostname }}"
 persistence:
   enabled: true
   size: "{{ n8n_k8s_persistence_size }}"
@@ -41,6 +51,57 @@ config:
   extraEnv:
     - name: N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS
       value: "true"
+{% if n8n_k8s_proxy_hops | int > 0 %}
+    # Trusted reverse-proxy hops, so n8n attributes the real client IP instead
+    # of the proxy's. Behind a Cloudflare-proxied nginx origin this is 2.
+    - name: N8N_PROXY_HOPS
+      value: "{{ n8n_k8s_proxy_hops | int }}"
+{% endif %}
+{% if n8n_k8s_sandbox_enabled | bool %}
+    # n8n Assistant and agents use the in-cluster Sandbox Service API. The
+    # API remains ClusterIP-only; only the n8n Pod is admitted by its policy.
+    - name: N8N_INSTANCE_AI_SANDBOX_ENABLED
+      value: "true"
+    - name: N8N_INSTANCE_AI_SANDBOX_PROVIDER
+      value: n8n-sandbox
+    - name: N8N_SANDBOX_SERVICE_URL
+      value: "{{ n8n_k8s_sandbox_api_url }}"
+    - name: N8N_SANDBOX_SERVICE_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: "{{ n8n_k8s_secret_name }}"
+          key: N8N_SANDBOX_SERVICE_API_KEY
+{% endif %}
+{% if n8n_k8s_starter_kit_enabled | bool %}
+{% if n8n_k8s_starter_kit_ollama_enabled | bool %}
+    # Upstream's .env exports OLLAMA_HOST into the n8n container so the Ollama
+    # nodes default to the in-cluster service rather than localhost.
+    - name: OLLAMA_HOST
+      value: "{{ n8n_k8s_starter_kit_ollama_service }}:11434"
+{% endif %}
+{% if n8n_k8s_starter_kit_shared_enabled | bool %}
+    # Upstream's .env setting; binary data lands on the shared claim instead of
+    # being held in the database.
+    - name: N8N_DEFAULT_BINARY_DATA_MODE
+      value: "filesystem"
+{% endif %}
+{% endif %}
 secretRefs:
   existingSecret: "{{ n8n_k8s_secret_name }}"
   env: {}
+{% if n8n_k8s_starter_kit_enabled | bool and n8n_k8s_starter_kit_shared_enabled | bool %}
+extraVolumes:
+  - name: shared
+    persistentVolumeClaim:
+      claimName: {{ n8n_k8s_starter_kit_shared_claim }}
+extraVolumeMounts:
+  - name: shared
+    mountPath: {{ n8n_k8s_starter_kit_shared_mount_path }}
+{% endif %}
+{% if n8n_k8s_starter_kit_enabled | bool %}
+# The self-hosted-ai-starter-kit workloads ride in this release as extra
+# objects, so Ollama, Qdrant and the demo-data import share the n8n release's
+# revision history and rollback.
+extraObjects:
+{% include 'starter-kit-objects.yml.j2' %}
+{% endif %}

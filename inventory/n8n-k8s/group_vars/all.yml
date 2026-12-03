@@ -9,3 +9,48 @@ n8n_k8s_tailscale_ingress_enabled: true
 n8n_k8s_tailscale_ingress_class: tailscale
 n8n_k8s_tailscale_connector_enabled: false
 n8n_k8s_tailscale_connector_routes: []
+
+# self-hosted-ai-starter-kit, rendered into the same Helm release as n8n.
+# Ollama runs CPU-only: this node has no GPU and no device plugin.
+n8n_k8s_starter_kit_enabled: true
+n8n_k8s_starter_kit_ollama_profile: cpu
+n8n_k8s_starter_kit_ollama_model: llama3.2
+# Host has ~15Gi total RAM shared with the rest of the k3s workloads, so the
+# Ollama limit is deliberately below what a larger model would want.
+n8n_k8s_starter_kit_ollama_memory_limit: 6Gi
+n8n_k8s_starter_kit_qdrant_enabled: true
+n8n_k8s_starter_kit_shared_enabled: true
+n8n_k8s_starter_kit_demo_data_enabled: true
+# n8n stays on its existing sqlite claim. Standing up this postgres and moving
+# n8n onto it is a separate, backed-up change; see docs/n8n-k8s-runbook.md.
+n8n_k8s_starter_kit_postgres_enabled: false
+n8n_k8s_starter_kit_postgres_adopt: false
+
+# Self-hosted n8n Sandbox Service. This single-node k3s 1.37 / Ubuntu 26.04
+# host cannot install Sysbox (upstream documents k8s 1.32-1.35 and Ubuntu
+# through 24.04, plus a dedicated node pool). Inventory therefore opts into
+# the documented privileged runner with Kubernetes user namespaces. The API
+# stays ClusterIP-only; NetworkPolicy permits the n8n pod as its HTTP caller.
+n8n_k8s_sandbox_enabled: true
+n8n_k8s_sandbox_isolation: privileged
+n8n_k8s_sandbox_acknowledge_privileged: true
+
+# ---------------------------------------------------------------------------
+# Public access: n8n.hashgrid.net -> 31.97.209.57 (Cloudflare-proxied)
+# ---------------------------------------------------------------------------
+# This waives the docs/praxis-k3s/k3s.md rule that nothing on this host may
+# expose public HTTP(S) listeners. The waiver is scoped to this one hostname
+# and is why nginx, not traefik, owns 80/443 here.
+n8n_public_edge_enabled: true
+n8n_public_edge_fqdn: n8n.hashgrid.net
+n8n_public_edge_origin_ip: 31.97.209.57
+# Only Cloudflare reaches the origin. n8n serves any Host header, so without
+# this the origin IP plus the right Host would bypass Cloudflare entirely.
+n8n_public_edge_restrict_to_cloudflare: true
+
+# The public name is canonical: n8n hands these URLs to external callers, so
+# webhooks must point at the publicly reachable name rather than the tailnet.
+# The tailnet Ingress stays up and still serves the editor.
+n8n_k8s_canonical_hostname: n8n.hashgrid.net
+# Cloudflare edge, then nginx.
+n8n_k8s_proxy_hops: 2

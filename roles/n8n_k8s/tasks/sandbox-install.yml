@@ -1,0 +1,500 @@
+---
+- name: Apply Sandbox Service chart-digest preflight
+  ansible.builtin.include_tasks:
+    file: sandbox-oci-preflight.yml
+    apply:
+      tags: [n8n, k8s, sandbox]
+  tags: [n8n, k8s, sandbox]
+
+- name: Resolve the digest-pinned cert-manager chart metadata
+  ansible.builtin.command:
+    argv:
+      - "{{ n8n_k8s_helm_binary_path }}"
+      - show
+      - chart
+      - "{{ n8n_k8s_cert_manager_chart_ref }}@{{ n8n_k8s_cert_manager_chart_digest }}"
+      - "--version={{ n8n_k8s_cert_manager_chart_version }}"
+  register: n8n_k8s_cert_manager_chart_metadata
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Require the pinned cert-manager chart digest to resolve
+  ansible.builtin.assert:
+    that:
+      - n8n_k8s_cert_manager_chart_metadata.rc == 0
+      - "'version: ' ~ n8n_k8s_cert_manager_chart_version in n8n_k8s_cert_manager_chart_metadata.stdout"
+    fail_msg: >-
+      The cert-manager chart digest does not resolve to the requested version;
+      refusing to install a mutable or mismatched certificate controller.
+  tags: [n8n, k8s, sandbox]
+
+- name: Install cert-manager with pinned OCI chart and CRDs
+  kubernetes.core.helm:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    name: "{{ n8n_k8s_cert_manager_release_name }}"
+    chart_ref: "{{ n8n_k8s_cert_manager_chart_ref }}@{{ n8n_k8s_cert_manager_chart_digest }}"
+    chart_version: "{{ n8n_k8s_cert_manager_chart_version }}"
+    release_namespace: "{{ n8n_k8s_cert_manager_namespace }}"
+    create_namespace: true
+    values:
+      crds:
+        enabled: true
+        keep: true
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          cpu: 200m
+          memory: 256Mi
+      cainjector:
+        resources:
+          requests:
+            cpu: 5m
+            memory: 32Mi
+          limits:
+            cpu: 100m
+            memory: 128Mi
+      webhook:
+        resources:
+          requests:
+            cpu: 5m
+            memory: 32Mi
+          limits:
+            cpu: 100m
+            memory: 128Mi
+      startupapicheck:
+        resources:
+          requests:
+            cpu: 5m
+            memory: 32Mi
+          limits:
+            cpu: 50m
+            memory: 64Mi
+    wait: true
+    timeout: 900s
+    atomic: true
+    cleanup_on_fail: true
+    state: present
+  register: n8n_k8s_cert_manager_helm
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Wait for cert-manager controller deployments
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    api_version: apps/v1
+    kind: Deployment
+    namespace: "{{ n8n_k8s_cert_manager_namespace }}"
+  register: n8n_k8s_cert_manager_deployments
+  retries: 36
+  delay: 5
+  until:
+    - n8n_k8s_cert_manager_deployments.resources | length >= 3
+    - >-
+      n8n_k8s_cert_manager_deployments.resources
+      | selectattr('status.availableReplicas', 'defined')
+      | selectattr('status.availableReplicas', 'equalto', 1)
+      | list | length >= 3
+  check_mode: false
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Create isolated Sandbox Service namespace with explicit PSA posture
+  kubernetes.core.k8s:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    state: present
+    apply: true
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ n8n_k8s_sandbox_namespace }}"
+        labels:
+          pod-security.kubernetes.io/enforce: privileged
+          pod-security.kubernetes.io/warn: restricted
+          pod-security.kubernetes.io/audit: restricted
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Disable service-account token automount in the isolated sandbox namespace
+  kubernetes.core.k8s:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    state: present
+    apply: true
+    definition:
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: default
+        namespace: "{{ n8n_k8s_sandbox_namespace }}"
+      automountServiceAccountToken: false
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Create the Sandbox Service runtime credentials Secret
+  kubernetes.core.k8s:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    state: present
+    apply: true
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ n8n_k8s_sandbox_auth_secret }}"
+        namespace: "{{ n8n_k8s_sandbox_namespace }}"
+        labels:
+          app.kubernetes.io/managed-by: ansible-n8n-k8s
+          app.kubernetes.io/part-of: n8n-sandbox-service
+      type: Opaque
+      stringData:
+        api-keys: "{{ n8n_k8s_sandbox_api_key }}"
+        runner-registration-token: "{{ n8n_k8s_sandbox_registration_token }}"
+        runner-api-key: "{{ n8n_k8s_sandbox_runner_api_key }}"
+        runner-api-keys: "{{ n8n_k8s_sandbox_runner_api_key }}"
+  no_log: true
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Create the private self-signed CA issuer
+  kubernetes.core.k8s:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    state: present
+    apply: true
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: Issuer
+      metadata:
+        name: "{{ n8n_k8s_sandbox_selfsigned_issuer }}"
+        namespace: "{{ n8n_k8s_sandbox_namespace }}"
+      spec:
+        selfSigned: {}
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Create the private Sandbox Service CA certificate
+  kubernetes.core.k8s:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    state: present
+    apply: true
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: Certificate
+      metadata:
+        name: "{{ n8n_k8s_sandbox_ca_certificate }}"
+        namespace: "{{ n8n_k8s_sandbox_namespace }}"
+      spec:
+        secretName: "{{ n8n_k8s_sandbox_ca_certificate }}"
+        commonName: n8n-sandbox-internal-ca
+        isCA: true
+        duration: "{{ n8n_k8s_sandbox_ca_duration }}"
+        renewBefore: "{{ n8n_k8s_sandbox_ca_renew_before }}"
+        privateKey:
+          algorithm: ECDSA
+          size: 256
+          rotationPolicy: Never
+        issuerRef:
+          name: "{{ n8n_k8s_sandbox_selfsigned_issuer }}"
+          kind: Issuer
+          group: cert-manager.io
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Wait for the private Sandbox Service CA certificate
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    api_version: cert-manager.io/v1
+    kind: Certificate
+    namespace: "{{ n8n_k8s_sandbox_namespace }}"
+    name: "{{ n8n_k8s_sandbox_ca_certificate }}"
+  register: n8n_k8s_sandbox_ca_status
+  retries: 36
+  delay: 5
+  until:
+    - n8n_k8s_sandbox_ca_status.resources | length == 1
+    - >-
+      n8n_k8s_sandbox_ca_status.resources[0].status.conditions | default([])
+      | selectattr('type', 'equalto', 'Ready')
+      | selectattr('status', 'equalto', 'True')
+      | list | length == 1
+  check_mode: false
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Create the namespaced CA issuer for Sandbox Service mTLS
+  kubernetes.core.k8s:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    state: present
+    apply: true
+    definition:
+      apiVersion: cert-manager.io/v1
+      kind: Issuer
+      metadata:
+        name: "{{ n8n_k8s_sandbox_ca_issuer }}"
+        namespace: "{{ n8n_k8s_sandbox_namespace }}"
+      spec:
+        ca:
+          secretName: "{{ n8n_k8s_sandbox_ca_certificate }}"
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Pre-pull Sandbox Service images into k3s containerd
+  ansible.builtin.command:
+    argv:
+      - k3s
+      - ctr
+      - images
+      - pull
+      - "docker.io/{{ item.repository }}:{{ item.tag }}"
+  loop:
+    - repository: "{{ n8n_k8s_sandbox_api_image_repository }}"
+      tag: "{{ n8n_k8s_sandbox_api_image_tag }}"
+    - repository: "{{ n8n_k8s_sandbox_runner_image_repository }}"
+      tag: "{{ n8n_k8s_sandbox_runner_image_tag }}"
+    - repository: "{{ n8n_k8s_sandbox_container_image_repository }}"
+      tag: "{{ n8n_k8s_sandbox_container_image_tag }}"
+  loop_control:
+    label: "{{ item.repository }}"
+  register: n8n_k8s_sandbox_image_pull
+  changed_when: n8n_k8s_sandbox_image_pull.rc == 0
+  become: true
+  when: not ansible_check_mode
+  tags: [n8n, k8s, sandbox]
+
+- name: Render the secret-free Sandbox Service Helm values
+  ansible.builtin.template:
+    src: sandbox-values.yml.j2
+    dest: /run/n8n-sandbox-values.yml
+    mode: "0600"
+  changed_when: false
+  check_mode: false
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Stage a clean directory for the digest-pinned Sandbox Service chart
+  ansible.builtin.file:
+    path: /run/n8n-sandbox-chart
+    state: absent
+  changed_when: false
+  check_mode: false
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Fetch the digest-pinned Sandbox Service chart for lint
+  ansible.builtin.command:
+    argv:
+      - "{{ n8n_k8s_helm_binary_path }}"
+      - pull
+      - "{{ n8n_k8s_sandbox_chart_ref }}@{{ n8n_k8s_sandbox_chart_digest }}"
+      - "--version={{ n8n_k8s_sandbox_chart_version }}"
+      - --destination
+      - /run/n8n-sandbox-chart
+      - --untar
+  changed_when: false
+  check_mode: false
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Lint the exact pinned Sandbox Service chart and values
+  ansible.builtin.command:
+    argv:
+      - "{{ n8n_k8s_helm_binary_path }}"
+      - lint
+      - /run/n8n-sandbox-chart/n8n-sandbox-service
+      - --strict
+      - --values
+      - /run/n8n-sandbox-values.yml
+  register: n8n_k8s_sandbox_chart_lint
+  changed_when: false
+  check_mode: false
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Render the exact Sandbox Service release manifests
+  ansible.builtin.command:
+    argv:
+      - "{{ n8n_k8s_helm_binary_path }}"
+      - template
+      - "{{ n8n_k8s_sandbox_release_name }}"
+      - "{{ n8n_k8s_sandbox_chart_ref }}@{{ n8n_k8s_sandbox_chart_digest }}"
+      - --version
+      - "{{ n8n_k8s_sandbox_chart_version }}"
+      - --namespace
+      - "{{ n8n_k8s_sandbox_namespace }}"
+      - --values
+      - /run/n8n-sandbox-values.yml
+  register: n8n_k8s_sandbox_render
+  changed_when: false
+  check_mode: false
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Require the rendered sandbox isolation, policy, service and image pins
+  ansible.builtin.assert:
+    that:
+      - n8n_k8s_sandbox_api_image_tag in n8n_k8s_sandbox_render.stdout
+      - n8n_k8s_sandbox_runner_image_tag in n8n_k8s_sandbox_render.stdout
+      - n8n_k8s_sandbox_container_image_tag in n8n_k8s_sandbox_render.stdout
+      - '"type: ClusterIP" in n8n_k8s_sandbox_render.stdout'
+      - '"n8n-sandbox-service-api" in n8n_k8s_sandbox_render.stdout'
+      - '"kubernetes.io/metadata.name: n8n" in n8n_k8s_sandbox_render.stdout'
+      - '"app.kubernetes.io/instance: n8n" in n8n_k8s_sandbox_render.stdout'
+      - >-
+        n8n_k8s_sandbox_isolation != 'privileged'
+        or 'privileged: true' in n8n_k8s_sandbox_render.stdout
+      - >-
+        n8n_k8s_sandbox_isolation != 'sysbox'
+        or ('runtimeClassName: sysbox-runc' in n8n_k8s_sandbox_render.stdout
+            and 'hostUsers: false' in n8n_k8s_sandbox_render.stdout)
+    fail_msg: >-
+      The upstream chart did not render the intended isolation, internal API,
+      n8n-only ingress policy, or pinned images.
+  tags: [n8n, k8s, sandbox]
+
+- name: Install or upgrade the pinned n8n Sandbox Service chart
+  kubernetes.core.helm:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    name: "{{ n8n_k8s_sandbox_release_name }}"
+    chart_ref: "{{ n8n_k8s_sandbox_chart_ref }}@{{ n8n_k8s_sandbox_chart_digest }}"
+    chart_version: "{{ n8n_k8s_sandbox_chart_version }}"
+    release_namespace: "{{ n8n_k8s_sandbox_namespace }}"
+    create_namespace: false
+    values_files:
+      - /run/n8n-sandbox-values.yml
+    wait: true
+    timeout: "{{ n8n_k8s_helm_timeout }}s"
+    atomic: true
+    cleanup_on_fail: true
+    state: present
+  register: n8n_k8s_sandbox_helm_result
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Remove rendered Sandbox Service Helm values
+  ansible.builtin.file:
+    path: /run/n8n-sandbox-values.yml
+    state: absent
+  changed_when: false
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Wait for the Sandbox Service API mTLS certificates
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    api_version: cert-manager.io/v1
+    kind: Certificate
+    namespace: "{{ n8n_k8s_sandbox_namespace }}"
+    name: "{{ item }}"
+  loop:
+    - "{{ n8n_k8s_sandbox_fullname }}-api-registration"
+    - "{{ n8n_k8s_sandbox_fullname }}-api-control-client"
+    - "{{ n8n_k8s_sandbox_fullname }}-{{ n8n_k8s_sandbox_isolation }}-runner-registration-client"
+    - "{{ n8n_k8s_sandbox_fullname }}-{{ n8n_k8s_sandbox_isolation }}-runner-control-server"
+  register: n8n_k8s_sandbox_certificates
+  retries: 36
+  delay: 5
+  until:
+    - n8n_k8s_sandbox_certificates.resources | default([]) | length == 1
+    - >-
+      n8n_k8s_sandbox_certificates.resources[0].status.conditions | default([])
+      | selectattr('type', 'equalto', 'Ready')
+      | selectattr('status', 'equalto', 'True')
+      | list | length == 1
+  check_mode: false
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Wait for the Sandbox Service API deployment
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    api_version: apps/v1
+    kind: Deployment
+    namespace: "{{ n8n_k8s_sandbox_namespace }}"
+    name: "{{ n8n_k8s_sandbox_fullname }}-api"
+  register: n8n_k8s_sandbox_api_deployment
+  retries: 60
+  delay: 10
+  until:
+    - n8n_k8s_sandbox_api_deployment.resources | length == 1
+    - n8n_k8s_sandbox_api_deployment.resources[0].status.availableReplicas | default(0) | int >= 1
+  check_mode: false
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Wait for the privileged Sandbox Service runner StatefulSet
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    api_version: apps/v1
+    kind: StatefulSet
+    namespace: "{{ n8n_k8s_sandbox_namespace }}"
+    name: "{{ n8n_k8s_sandbox_fullname }}-{{ n8n_k8s_sandbox_isolation }}-runner"
+  register: n8n_k8s_sandbox_runner_statefulset
+  retries: 60
+  delay: 10
+  until:
+    - n8n_k8s_sandbox_runner_statefulset.resources | length == 1
+    - n8n_k8s_sandbox_runner_statefulset.resources[0].status.readyReplicas | default(0) | int >= 1
+  check_mode: false
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Read the live Sandbox Service pods for image and readiness verification
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ n8n_k8s_kubeconfig }}"
+    context: "{{ n8n_k8s_context }}"
+    api_version: v1
+    kind: Pod
+    namespace: "{{ n8n_k8s_sandbox_namespace }}"
+  register: n8n_k8s_sandbox_pods
+  check_mode: false
+  become: true
+  tags: [n8n, k8s, sandbox]
+
+- name: Require live Sandbox Service pods ready on the pinned image indexes
+  ansible.builtin.assert:
+    that:
+      - >-
+        n8n_k8s_sandbox_pods.resources
+        | selectattr('metadata.name', 'search', '-api-')
+        | list | length == 1
+      - >-
+        n8n_k8s_sandbox_pods.resources
+        | selectattr('metadata.name', 'search', n8n_k8s_sandbox_isolation ~ '-runner')
+        | list | length == 1
+      - >-
+        n8n_k8s_sandbox_pods.resources
+        | map(attribute='status.containerStatuses', default=[])
+        | flatten | rejectattr('ready', 'equalto', true)
+        | list | length == 0
+      - >-
+        n8n_k8s_sandbox_pods.resources
+        | selectattr('metadata.name', 'search', '-api-')
+        | map(attribute='status.containerStatuses', default=[])
+        | flatten | selectattr('imageID', 'search', n8n_k8s_sandbox_api_image_index_digest)
+        | list | length == 1
+      - >-
+        n8n_k8s_sandbox_pods.resources
+        | selectattr('metadata.name', 'search', n8n_k8s_sandbox_isolation ~ '-runner')
+        | map(attribute='status.containerStatuses', default=[])
+        | flatten | selectattr('imageID', 'search', n8n_k8s_sandbox_runner_image_index_digest)
+        | list | length == 1
+    fail_msg: >-
+      Sandbox Service Pods are not both ready on the reviewed multi-arch image
+      index digests. Inspect the live Pod status before retrying.
+  tags: [n8n, k8s, sandbox]
